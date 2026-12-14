@@ -301,13 +301,24 @@ func segbVisitSepRefs(c *Config, page []byte, headStride int, f func(off int)) e
 	if !ok {
 		return errSegbLayout
 	}
+	it := c.inlineT()
+	maxOvfP := it - headStride
 	for i := 0; i < n; i++ {
-		_, end, ovf, ok := segbSpanAt(c, page, dirBase, i, p, headStride, hb, heapEnd)
-		if !ok {
+		pair := le.Uint32(page[dirBase+2*i:])
+		off := int(pair) & 0x7fff
+		end := int(pair>>16) & 0x7fff
+		if off > end || end > heapEnd {
 			return errSegbSpan
 		}
-		if ovf {
-			f(hb + end - keyExtSize)
+		if pair&ovfMark != 0 {
+			if end-off < keyExtSize {
+				return errSegbSpan
+			}
+			sufEnd := end - keyExtSize
+			if p > maxOvfP || p+(sufEnd-off) != it || getKeyExt(page[hb+sufEnd:]).Len <= uint32(it) {
+				return errSegbSpan
+			}
+			f(hb + sufEnd)
 		}
 	}
 	return nil
@@ -391,14 +402,23 @@ func plainVisitSepRefs(c *Config, page []byte, f func(off int)) error {
 	if !ok {
 		return errPlainDir
 	}
+	bs := branchStart(c)
+	it := c.inlineT()
 	for i := 0; i < n; i++ {
-		off, kl, ovf, ok := plainCell(c, page, i, dirEnd, ce)
-		if !ok {
+		rec := le.Uint32(page[bs+plainDirEntry*i:])
+		off := int(uint16(rec))
+		raw := int(rec >> 16)
+		if raw&ovfMark == 0 {
+			if off < dirEnd || off+raw+8 > ce {
+				return errPlainCell
+			}
+			continue
+		}
+		kl := raw &^ ovfMark
+		if kl != it || off < dirEnd || off+kl+keyExtSize+8 > ce || getKeyExt(page[off+kl:]).Len <= uint32(it) {
 			return errPlainCell
 		}
-		if ovf {
-			f(off + kl)
-		}
+		f(off + kl)
 	}
 	return nil
 }

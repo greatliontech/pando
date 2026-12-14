@@ -290,34 +290,36 @@ func segbHasMarked(page []byte, dirBase, n int) bool {
 	return false
 }
 
-// segbCmpAt orders slot i's separator (prefix-stripped) against the
-// prefix-stripped probe t. For a marked slot the tie past the resident
-// suffix resolves through tc — the probe tail there is exactly the full
-// key's bytes past the resident cut. ok=false when the span does not
-// lie inside the heap or carries a malformed overflow cut.
-func segbCmpAt(c *Config, page []byte, dirBase, i, p, headStride, hb, heapEnd int, t []byte, tc TailCompare) (int, bool) {
+// segbReadSpan reads slot i's prefix-stripped suffix span (including the
+// trailing key-extent reference when ovf is true) in a single adjacent u16-pair
+// load, returning ok=false when the span is unordered or overruns heapEnd.
+func segbReadSpan(page []byte, dirBase, i, hb, heapEnd int) (span []byte, ovf, ok bool) {
 	pair := le.Uint32(page[dirBase+2*i:])
 	off := int(pair) & 0x7fff
 	end := int(pair>>16) & 0x7fff
 	if off > end || end > heapEnd {
-		return 0, false
+		return nil, false, false
 	}
-	if pair&ovfMark == 0 {
-		return bytes.Compare(page[hb+off:hb+end], t), true
-	}
-	if end-off < keyExtSize {
+	return page[hb+off : hb+end], pair&ovfMark != 0, true
+}
+
+// segbCmpOvfSpan orders a marked span bounded by segbReadSpan against the
+// prefix-stripped probe t, validating the resident cut T and resolving ties
+// past T through tc.
+func segbCmpOvfSpan(c *Config, span []byte, p, headStride int, t []byte, tc TailCompare) (int, bool) {
+	if len(span) < keyExtSize {
 		return 0, false
 	}
 	it := c.inlineT()
-	sufEnd := end - keyExtSize
-	if p > it-headStride || p+(sufEnd-off) != it {
+	sufLen := len(span) - keyExtSize
+	if p > it-headStride || p+sufLen != it {
 		return 0, false
 	}
-	ke := getKeyExt(page[hb+sufEnd:])
+	ke := getKeyExt(span[sufLen:])
 	if ke.Len <= uint32(it) {
 		return 0, false
 	}
-	return cmpOvf(page[hb+off:hb+sufEnd], ke, t, tc), true
+	return cmpOvf(span[:sufLen], ke, t, tc), true
 }
 
 // findIdx returns the insertion index for the prefix-stripped key t —
@@ -334,9 +336,18 @@ func (l BranchSegregated) findIdx(c *Config, page []byte, n, p, dirBase, hb, hea
 		return lo, false, nil
 	}
 	if lo+1 == n || getHead4At(heads, lo+1) != pt {
-		cc, ok := segbCmpAt(c, page, dirBase, lo, p, head4Size, hb, heapEnd, t, tc)
+		span, ovf, ok := segbReadSpan(page, dirBase, lo, hb, heapEnd)
 		if !ok {
 			return 0, false, errSegbSpan
+		}
+		var cc int
+		if !ovf {
+			cc = bytes.Compare(span, t)
+		} else {
+			cc, ok = segbCmpOvfSpan(c, span, p, head4Size, t, tc)
+			if !ok {
+				return 0, false, errSegbSpan
+			}
 		}
 		if cc == 0 {
 			return lo, true, nil
@@ -353,9 +364,18 @@ func (l BranchSegregated) findIdx(c *Config, page []byte, n, p, dirBase, hb, hea
 			hi = m - 1
 			continue
 		}
-		cc, ok := segbCmpAt(c, page, dirBase, m, p, head4Size, hb, heapEnd, t, tc)
+		span, ovf, ok := segbReadSpan(page, dirBase, m, hb, heapEnd)
 		if !ok {
 			return 0, false, errSegbSpan
+		}
+		var cc int
+		if !ovf {
+			cc = bytes.Compare(span, t)
+		} else {
+			cc, ok = segbCmpOvfSpan(c, span, p, head4Size, t, tc)
+			if !ok {
+				return 0, false, errSegbSpan
+			}
 		}
 		if cc == 0 {
 			return m, true, nil
@@ -373,9 +393,18 @@ func segbFindIdxNoHeads(c *Config, page []byte, n, p, dirBase, hb, heapEnd int, 
 	lo, hi := 0, n-1
 	for lo <= hi {
 		m := int(uint(lo+hi) >> 1)
-		cc, ok := segbCmpAt(c, page, dirBase, m, p, 0, hb, heapEnd, t, tc)
+		span, ovf, ok := segbReadSpan(page, dirBase, m, hb, heapEnd)
 		if !ok {
 			return 0, false, errSegbSpan
+		}
+		var cc int
+		if !ovf {
+			cc = bytes.Compare(span, t)
+		} else {
+			cc, ok = segbCmpOvfSpan(c, span, p, 0, t, tc)
+			if !ok {
+				return 0, false, errSegbSpan
+			}
 		}
 		if cc == 0 {
 			return m, true, nil
@@ -766,50 +795,70 @@ func OvfSepMustBeGreater(ovfPrefix, bound []byte) (disarm, ok bool) {
 	return false, true
 }
 
-// VerifySegregatedChildFence verifies in O(log2 n) probes that BranchSegregated
-// (0x04) page's header, SepHeads binary-search path, and 4-byte tie pivots
-// route every key in the page-local child interval [lo, hi) to childIdx. When
-// childIdx > 0, lo must be separator childIdx-1's inline key on page; when
-// childIdx < SepCount(page), hi must be separator childIdx's inline key on page.
-func VerifySegregatedChildFence(c *Config, page []byte, childIdx int, lo, hi []byte) (bool, error) {
-	if !owns(page, PageBranchSegBase) || page[1] != 0 || pageRegionBase(page) != 0 || ExtentCount(page) != 0 {
-		return false, errSegbShape
+const errFenceOrder StructError = "branch child routing fence out of order"
+
+func comparePrefixSuf(prefix, suf, b []byte) int {
+	if len(prefix) > 0 {
+		if len(b) < len(prefix) {
+			if c := bytes.Compare(prefix[:len(b)], b); c != 0 {
+				return c
+			}
+			return 1
+		}
+		if c := bytes.Compare(prefix, b[:len(prefix)]); c != 0 {
+			return c
+		}
+		b = b[len(prefix):]
 	}
-	n, p, dirBase, hb, heapEnd, _, ce, ok := segbDirAt(c, page, head4Size)
-	if !ok {
-		return false, errSegbLayout
+	return bytes.Compare(suf, b)
+}
+
+func ovfPrefixSufMustBeLess(prefix, suf, bound []byte) (disarm, ok bool) {
+	if len(prefix) > 0 {
+		k := min(len(prefix), len(bound))
+		if cmp := bytes.Compare(prefix[:k], bound[:k]); cmp != 0 {
+			return false, cmp < 0
+		}
+		if len(bound) < len(prefix) {
+			return false, false
+		}
+		bound = bound[len(prefix):]
 	}
-	if int(le.Uint16(page[dirBase:]))&^ovfMark != 0 {
-		return false, errSegbShape
+	return OvfSepMustBeLess(suf, bound)
+}
+
+func ovfPrefixSufMustBeGreater(prefix, suf, bound []byte) (disarm, ok bool) {
+	if len(prefix) > 0 {
+		k := min(len(prefix), len(bound))
+		if cmp := bytes.Compare(prefix[:k], bound[:k]); cmp != 0 {
+			return false, cmp > 0
+		}
+		if len(bound) < len(prefix) {
+			return false, true
+		}
+		bound = bound[len(prefix):]
 	}
-	if childIdx < 0 || childIdx > n {
-		return false, errSegbIndex
-	}
-	if n == 0 {
-		return false, nil
-	}
+	return OvfSepMustBeGreater(suf, bound)
+}
+
+func segbVerifyHead4ChildPivots(
+	c *Config,
+	page []byte,
+	n, p, dirBase, hb, heapEnd, childIdx int,
+	loT, hiT []byte,
+) (bool, error) {
 	bs := branchStart(c)
 	heads := page[bs : bs+head4Size*n]
-	prefix := page[ce-p : ce]
 
-	var loT, hiT []byte
 	var loP uint32
 	hiP := ^uint32(0)
 	if childIdx > 0 {
-		if len(lo) < p || !bytes.Equal(lo[:p], prefix) {
-			return false, errSegbShape
-		}
-		loT = lo[p:]
 		loP = head4(loT)
 		if getHead4At(heads, childIdx-1) != loP {
 			return false, errSegbShape
 		}
 	}
 	if childIdx < n {
-		if len(hi) < p || !bytes.Equal(hi[:p], prefix) {
-			return false, errSegbShape
-		}
-		hiT = hi[p:]
 		hiP = head4(hiT)
 		if getHead4At(heads, childIdx) != hiP {
 			return false, errSegbShape
@@ -935,4 +984,257 @@ func VerifySegregatedChildFence(c *Config, page []byte, childIdx int, lo, hi []b
 		}
 	}
 	return false, nil
+}
+
+// VerifySegregatedChildFence verifies in O(log2 n) probes that BranchSegregated
+// (0x04) page's header, SepHeads binary-search path, and 4-byte tie pivots
+// route every key in the page-local child interval [lo, hi) to childIdx. When
+// childIdx > 0, lo must be separator childIdx-1's inline key on page; when
+// childIdx < SepCount(page), hi must be separator childIdx's inline key on page.
+func VerifySegregatedChildFence(c *Config, page []byte, childIdx int, lo, hi []byte) (bool, error) {
+	if !owns(page, PageBranchSegBase) || page[1] != 0 || pageRegionBase(page) != 0 || ExtentCount(page) != 0 {
+		return false, errSegbShape
+	}
+	n, p, dirBase, hb, heapEnd, _, ce, ok := segbDirAt(c, page, head4Size)
+	if !ok {
+		return false, errSegbLayout
+	}
+	if int(le.Uint16(page[dirBase:]))&^ovfMark != 0 {
+		return false, errSegbShape
+	}
+	if childIdx < 0 || childIdx > n {
+		return false, errSegbIndex
+	}
+	if n == 0 {
+		return false, nil
+	}
+	prefix := page[ce-p : ce]
+	var loT, hiT []byte
+	if childIdx > 0 {
+		if len(lo) < p || !bytes.Equal(lo[:p], prefix) {
+			return false, errSegbShape
+		}
+		loT = lo[p:]
+	}
+	if childIdx < n {
+		if len(hi) < p || !bytes.Equal(hi[:p], prefix) {
+			return false, errSegbShape
+		}
+		hiT = hi[p:]
+	}
+	return segbVerifyHead4ChildPivots(c, page, n, p, dirBase, hb, heapEnd, childIdx, loT, hiT)
+}
+
+// StepSegregatedChildFence validates one BranchSegregated (0x04) level routed
+// to childIdx in [0, SepCount(page)] against incoming ancestor bounds [lo, hi)
+// in a single header/directory pass without intermediate scratch assembly.
+// lo and hi are caller-owned scratch/bound slices reused via [:0] on non-disarm
+// success; they must have disjoint backing arrays and must not alias page.
+func StepSegregatedChildFence(
+	c *Config,
+	page []byte,
+	childIdx int,
+	lo []byte, hasLo bool,
+	hi []byte, hasHi bool,
+) ([]byte, bool, []byte, bool, bool, error) {
+	return segbStepChildFence(c, page, false, childIdx, lo, hasLo, hi, hasHi)
+}
+
+// StepBufferedChildFence validates one quiescent BranchBuffered (0x05) level
+// (carrying zero buffered messages, zero linked sidecars, and unarmed fence)
+// routed to childIdx in [0, SepCount(page)] against incoming ancestor bounds
+// [lo, hi) in a single header/directory pass without intermediate scratch
+// assembly. lo and hi are caller-owned scratch/bound slices reused via [:0] on
+// non-disarm success; they must have disjoint backing arrays and must not alias page.
+func StepBufferedChildFence(
+	c *Config,
+	page []byte,
+	childIdx int,
+	lo []byte, hasLo bool,
+	hi []byte, hasHi bool,
+) ([]byte, bool, []byte, bool, bool, error) {
+	return segbStepChildFence(c, page, true, childIdx, lo, hasLo, hi, hasHi)
+}
+
+func segbStepChildFence(
+	c *Config,
+	page []byte,
+	buffered bool,
+	childIdx int,
+	lo []byte, hasLo bool,
+	hi []byte, hasHi bool,
+) ([]byte, bool, []byte, bool, bool, error) {
+	headStride := head4Size
+	if buffered {
+		headStride = 0
+		if len(page) < c.PageSize || !owns(page, PageBranchSegBuffer) || page[1]&^flagBufferFence != 0 || pageRegionBase(page) != 0 || ExtentCount(page) != 0 {
+			return lo, false, hi, false, false, errBufShape
+		}
+	} else {
+		if len(page) < c.PageSize || !owns(page, PageBranchSegBase) || page[1] != 0 || pageRegionBase(page) != 0 || ExtentCount(page) != 0 {
+			return lo, false, hi, false, false, errSegbShape
+		}
+	}
+	n, p, dirBase, hb, heapEnd, ptrBase, ce, ok := segbDirAt(c, page, headStride)
+	if !ok {
+		return lo, false, hi, false, false, errSegbLayout
+	}
+	if int(le.Uint16(page[dirBase:]))&^ovfMark != 0 {
+		return lo, false, hi, false, false, errSegbShape
+	}
+	if buffered {
+		loWin, hiWin := hb+heapEnd, ptrBase
+		isFenced := page[1]&flagBufferFence != 0
+		if isFenced {
+			hiWin -= fenceBlock
+		}
+		if hiWin-4 >= loWin {
+			if isFenced {
+				fb := ptrBase - fenceBlock
+				if int(page[fb]) > fenceLen || int(page[fb+1]) > fenceLen {
+					return lo, false, hi, false, false, errBufFence
+				}
+			}
+			if le.Uint32(page[hiWin-4:]) != 0 {
+				return lo, false, hi, false, false, errBufShape
+			}
+		}
+	}
+	if childIdx < 0 || childIdx > n {
+		return lo, false, hi, false, false, errFenceOrder
+	}
+	if n == 0 {
+		return lo, hasLo, hi, hasHi, false, nil
+	}
+	prefix := page[ce-p : ce]
+	var loT, hiT []byte
+
+	if childIdx > 0 {
+		off, end, ovf, spanOK := segbSpanAt(c, page, dirBase, childIdx-1, p, headStride, hb, heapEnd)
+		if !spanOK {
+			return lo, false, hi, false, false, errSegbSpan
+		}
+		if ovf {
+			suf := page[hb+off : hb+end-keyExtSize]
+			if hasLo {
+				if _, ok := ovfPrefixSufMustBeGreater(prefix, suf, lo); !ok {
+					return lo, false, hi, false, false, errFenceOrder
+				}
+			}
+			if hasHi {
+				if _, ok := ovfPrefixSufMustBeLess(prefix, suf, hi); !ok {
+					return lo, false, hi, false, false, errFenceOrder
+				}
+			}
+			return lo, false, hi, false, true, nil
+		}
+		suf := page[hb+off : hb+end]
+		if p+len(suf) == 0 ||
+			(hasLo && comparePrefixSuf(prefix, suf, lo) < 0) ||
+			(hasHi && comparePrefixSuf(prefix, suf, hi) >= 0) {
+			return lo, false, hi, false, false, errFenceOrder
+		}
+		loT = suf
+	}
+
+	if childIdx < n {
+		off, end, ovf, spanOK := segbSpanAt(c, page, dirBase, childIdx, p, headStride, hb, heapEnd)
+		if !spanOK {
+			return lo, false, hi, false, false, errSegbSpan
+		}
+		if ovf {
+			suf := page[hb+off : hb+end-keyExtSize]
+			if childIdx > 0 {
+				if _, ok := OvfSepMustBeGreater(suf, loT); !ok {
+					return lo, false, hi, false, false, errFenceOrder
+				}
+			} else if hasLo {
+				if _, ok := ovfPrefixSufMustBeGreater(prefix, suf, lo); !ok {
+					return lo, false, hi, false, false, errFenceOrder
+				}
+			}
+			if hasHi {
+				if _, ok := ovfPrefixSufMustBeLess(prefix, suf, hi); !ok {
+					return lo, false, hi, false, false, errFenceOrder
+				}
+			}
+			return lo, false, hi, false, true, nil
+		}
+		suf := page[hb+off : hb+end]
+		if p+len(suf) == 0 ||
+			(childIdx > 0 && bytes.Compare(suf, loT) <= 0) ||
+			(childIdx == 0 && hasLo && comparePrefixSuf(prefix, suf, lo) <= 0) ||
+			(hasHi && comparePrefixSuf(prefix, suf, hi) >= 0) {
+			return lo, false, hi, false, false, errFenceOrder
+		}
+		hiT = suf
+	}
+
+	if !buffered {
+		disarm, err := segbVerifyHead4ChildPivots(c, page, n, p, dirBase, hb, heapEnd, childIdx, loT, hiT)
+		if err != nil || disarm {
+			return lo, false, hi, false, disarm, err
+		}
+	} else {
+		for bLo, bHi := 0, n-1; bLo <= bHi; {
+			m := int(uint(bLo+bHi) >> 1)
+			if m < childIdx {
+				if m < childIdx-1 {
+					off, end, ovf, spanOK := segbSpanAt(c, page, dirBase, m, p, 0, hb, heapEnd)
+					if !spanOK {
+						return lo, false, hi, false, false, errSegbSpan
+					}
+					if ovf {
+						suf := page[hb+off : hb+end-keyExtSize]
+						disarm, ok := OvfSepMustBeLess(suf, loT)
+						if !ok {
+							return lo, false, hi, false, false, errFenceOrder
+						}
+						if disarm {
+							return lo, false, hi, false, true, nil
+						}
+					} else {
+						suf := page[hb+off : hb+end]
+						if p+len(suf) == 0 || bytes.Compare(suf, loT) >= 0 {
+							return lo, false, hi, false, false, errFenceOrder
+						}
+					}
+				}
+				bLo = m + 1
+			} else {
+				if m > childIdx {
+					off, end, ovf, spanOK := segbSpanAt(c, page, dirBase, m, p, 0, hb, heapEnd)
+					if !spanOK {
+						return lo, false, hi, false, false, errSegbSpan
+					}
+					if ovf {
+						suf := page[hb+off : hb+end-keyExtSize]
+						disarm, ok := OvfSepMustBeGreater(suf, hiT)
+						if !ok {
+							return lo, false, hi, false, false, errFenceOrder
+						}
+						if disarm {
+							return lo, false, hi, false, true, nil
+						}
+					} else {
+						suf := page[hb+off : hb+end]
+						if p+len(suf) == 0 || bytes.Compare(hiT, suf) >= 0 {
+							return lo, false, hi, false, false, errFenceOrder
+						}
+					}
+				}
+				bHi = m - 1
+			}
+		}
+	}
+
+	if childIdx > 0 {
+		lo = append(append(lo[:0], prefix...), loT...)
+		hasLo = true
+	}
+	if childIdx < n {
+		hi = append(append(hi[:0], prefix...), hiT...)
+		hasHi = true
+	}
+	return lo, hasLo, hi, hasHi, false, nil
 }

@@ -545,22 +545,21 @@ func (l LeafSegregated) buildWithLCPs(c *Config, page []byte, es []Entry, groups
 // without allocating extent-reference pointers.
 func segSearchVal(p []byte, flags byte, voff, bound, lo, lim int) (val []byte, ve ExtentRef, hasVE, ok bool) {
 	if voff < lo || bound < voff || bound > lim {
-		return nil, ExtentRef{}, false, false
+		return
 	}
-	pos := voff
 	if flags&entryKeyExt != 0 {
-		if pos+keyExtSize > bound {
-			return nil, ExtentRef{}, false, false
+		voff += keyExtSize
+		if voff > bound {
+			return
 		}
-		pos += keyExtSize
 	}
 	if flags&entryValExt != 0 {
-		if pos+valExtSize != bound {
-			return nil, ExtentRef{}, false, false
+		if voff+valExtSize == bound {
+			ve, hasVE, ok = getValExt(p[voff:]), true, true
 		}
-		return nil, getValExt(p[pos:]), true, true
+		return
 	}
-	return p[pos:bound], ExtentRef{}, false, true
+	return p[voff:bound], ve, false, true
 }
 
 // Search returns the entry stored under key. The group scan is a

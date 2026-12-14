@@ -2,6 +2,8 @@ package node
 
 import (
 	"bytes"
+	"errors"
+	"fmt"
 	"slices"
 	"sort"
 	"testing"
@@ -403,5 +405,740 @@ func TestSepAtMatchesDecodeAll(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestStepChildFenceEquivalenceAndCorruptionGuards(t *testing.T) {
+	const p0 = UnitID(0x0fff)
+	type branchValidator interface {
+		branch
+		Validate(c *Config, page []byte) error
+	}
+	type branchStepper struct {
+		name string
+		b    branchValidator
+		step func(c *Config, page []byte, childIdx int, lo []byte, hasLo bool, hi []byte, hasHi bool) ([]byte, bool, []byte, bool, bool, error)
+	}
+	steppers := []branchStepper{
+		{"plain", BranchPlain{}, StepPlainChildFence},
+		{"segregated", BranchSegregated{}, StepSegregatedChildFence},
+		{"buffered", BranchBuffered{}, StepBufferedChildFence},
+	}
+
+	refStep := func(b branchValidator, c *Config, page []byte, childIdx int, lo []byte, hasLo bool, hi []byte, hasHi bool) ([]byte, bool, []byte, bool, bool, error) {
+		if len(page) < c.PageSize || pageType(page) != b.Type() {
+			return lo, false, hi, false, false, ErrStructure
+		}
+		nsep := b.SepCount(c, page)
+		if childIdx < 0 || childIdx > nsep {
+			return lo, false, hi, false, false, ErrStructure
+		}
+		if nsep == 0 {
+			if err := b.Validate(c, page); err != nil {
+				return lo, false, hi, false, false, err
+			}
+			return lo, hasLo, hi, hasHi, false, nil
+		}
+		var kb []byte
+		if childIdx > 0 {
+			s, err := b.SepAt(c, page, childIdx-1, &kb)
+			if err != nil {
+				return lo, false, hi, false, false, err
+			}
+			if s.KeyExt != nil {
+				if hasLo {
+					if _, ok := OvfSepMustBeGreater(s.Key, lo); !ok {
+						return lo, false, hi, false, false, ErrStructure
+					}
+				}
+				if hasHi {
+					if _, ok := OvfSepMustBeLess(s.Key, hi); !ok {
+						return lo, false, hi, false, false, ErrStructure
+					}
+				}
+				return lo, false, hi, false, true, nil
+			}
+			if len(s.Key) == 0 || (hasLo && bytes.Compare(s.Key, lo) < 0) || (hasHi && bytes.Compare(s.Key, hi) >= 0) {
+				return lo, false, hi, false, false, ErrStructure
+			}
+			lo = append(lo[:0], s.Key...)
+			hasLo = true
+		}
+		if childIdx < nsep {
+			s, err := b.SepAt(c, page, childIdx, &kb)
+			if err != nil {
+				return lo, false, hi, false, false, err
+			}
+			if s.KeyExt != nil {
+				if hasLo {
+					if _, ok := OvfSepMustBeGreater(s.Key, lo); !ok {
+						return lo, false, hi, false, false, ErrStructure
+					}
+				}
+				if hasHi {
+					if _, ok := OvfSepMustBeLess(s.Key, hi); !ok {
+						return lo, false, hi, false, false, ErrStructure
+					}
+				}
+				return lo, false, hi, false, true, nil
+			}
+			if len(s.Key) == 0 || (hasLo && bytes.Compare(s.Key, lo) <= 0) || (hasHi && bytes.Compare(s.Key, hi) >= 0) {
+				return lo, false, hi, false, false, ErrStructure
+			}
+			hi = append(hi[:0], s.Key...)
+			hasHi = true
+		}
+		if b.Type() == PageBranchSegBase {
+			// Independent SepHeads + SepAt reference checker (never calling segbVerifyHead4ChildPivots):
+			if page[1] != 0 || pageRegionBase(page) != 0 || ExtentCount(page) != 0 {
+				return lo, false, hi, false, false, ErrStructure
+			}
+			n, p, dirBase, _, _, _, ce, ok := segbDirAt(c, page, head4Size)
+			if !ok || n != nsep || int(le.Uint16(page[dirBase:]))&^ovfMark != 0 {
+				return lo, false, hi, false, false, ErrStructure
+			}
+			prefix := page[ce-p : ce]
+			heads := page[branchStart(c) : branchStart(c)+head4Size*n]
+			var loP uint32
+			hiP := ^uint32(0)
+			if childIdx > 0 {
+				if len(lo) < p || !bytes.Equal(lo[:p], prefix) {
+					return lo, false, hi, false, false, ErrStructure
+				}
+				loP = head4(lo[p:])
+				if getHead4At(heads, childIdx-1) != loP {
+					return lo, false, hi, false, false, ErrStructure
+				}
+			}
+			if childIdx < n {
+				if len(hi) < p || !bytes.Equal(hi[:p], prefix) {
+					return lo, false, hi, false, false, ErrStructure
+				}
+				hiP = head4(hi[p:])
+				if getHead4At(heads, childIdx) != hiP {
+					return lo, false, hi, false, false, ErrStructure
+				}
+			}
+			for loH, hiH := 0, n; loH < hiH; {
+				m := (loH + hiH) >> 1
+				hm := getHead4At(heads, m)
+				if m < childIdx {
+					if hm > loP {
+						return lo, false, hi, false, false, ErrStructure
+					}
+					loH = m + 1
+				} else {
+					if hm < hiP {
+						return lo, false, hi, false, false, ErrStructure
+					}
+					hiH = m
+				}
+			}
+			checkSepPivot := func(m int, wantLtLo bool) (bool, error) {
+				ms, err := b.SepAt(c, page, m, &kb)
+				if err != nil {
+					return false, err
+				}
+				if len(ms.Key) < p || !bytes.Equal(ms.Key[:p], prefix) || getHead4At(heads, m) != head4(ms.Key[p:]) {
+					return false, ErrStructure
+				}
+				if ms.KeyExt != nil {
+					if wantLtLo {
+						disarm, ok := OvfSepMustBeLess(ms.Key, lo)
+						if !ok {
+							return false, ErrStructure
+						}
+						return disarm, nil
+					}
+					disarm, ok := OvfSepMustBeGreater(ms.Key, hi)
+					if !ok {
+						return false, ErrStructure
+					}
+					return disarm, nil
+				}
+				if len(ms.Key) == 0 {
+					return false, ErrStructure
+				}
+				if wantLtLo && bytes.Compare(ms.Key, lo) >= 0 {
+					return false, ErrStructure
+				}
+				if !wantLtLo && bytes.Compare(hi, ms.Key) >= 0 {
+					return false, ErrStructure
+				}
+				return false, nil
+			}
+			if childIdx > 0 {
+				lo0 := lowerBoundHead4(heads, loP)
+				if lo0 > childIdx-1 || getHead4At(heads, lo0) != loP {
+					return lo, false, hi, false, false, ErrStructure
+				}
+				if lo0+1 == n || getHead4At(heads, lo0+1) != loP {
+					if lo0 != childIdx-1 {
+						return lo, false, hi, false, false, ErrStructure
+					}
+				} else {
+					for bLo, bHi := lo0, n-1; bLo <= bHi; {
+						m := int(uint(bLo+bHi) >> 1)
+						hm := getHead4At(heads, m)
+						if m < childIdx {
+							if hm > loP {
+								return lo, false, hi, false, false, ErrStructure
+							}
+							if m < childIdx-1 {
+								disarm, err := checkSepPivot(m, true)
+								if err != nil || disarm {
+									return lo, false, hi, false, disarm, err
+								}
+							}
+							bLo = m + 1
+						} else {
+							if hm <= loP {
+								if childIdx >= n {
+									return lo, false, hi, false, false, ErrStructure
+								}
+								if m > childIdx {
+									disarm, err := checkSepPivot(m, false)
+									if err != nil || disarm {
+										return lo, false, hi, false, disarm, err
+									}
+								}
+							}
+							bHi = m - 1
+						}
+					}
+				}
+			}
+			if childIdx < n && (childIdx == 0 || loP < hiP) && childIdx+1 < n && getHead4At(heads, childIdx+1) == hiP {
+				for bLo, bHi := childIdx, n-1; bLo <= bHi; {
+					m := int(uint(bLo+bHi) >> 1)
+					if getHead4At(heads, m) <= hiP && m > childIdx {
+						disarm, err := checkSepPivot(m, false)
+						if err != nil || disarm {
+							return lo, false, hi, false, disarm, err
+						}
+					}
+					bHi = m - 1
+				}
+			}
+			return lo, hasLo, hi, hasHi, false, nil
+		}
+		for bLo, bHi := 0, nsep-1; bLo <= bHi; {
+			m := int(uint(bLo+bHi) >> 1)
+			if m < childIdx {
+				if m < childIdx-1 {
+					ms, err := b.SepAt(c, page, m, &kb)
+					if err != nil {
+						return lo, false, hi, false, false, err
+					}
+					if ms.KeyExt != nil {
+						disarm, ok := OvfSepMustBeLess(ms.Key, lo)
+						if !ok {
+							return lo, false, hi, false, false, ErrStructure
+						}
+						if disarm {
+							return lo, false, hi, false, true, nil
+						}
+					} else if len(ms.Key) == 0 || bytes.Compare(ms.Key, lo) >= 0 {
+						return lo, false, hi, false, false, ErrStructure
+					}
+				}
+				bLo = m + 1
+			} else {
+				if m > childIdx {
+					ms, err := b.SepAt(c, page, m, &kb)
+					if err != nil {
+						return lo, false, hi, false, false, err
+					}
+					if ms.KeyExt != nil {
+						disarm, ok := OvfSepMustBeGreater(ms.Key, hi)
+						if !ok {
+							return lo, false, hi, false, false, ErrStructure
+						}
+						if disarm {
+							return lo, false, hi, false, true, nil
+						}
+					} else if len(ms.Key) == 0 || bytes.Compare(hi, ms.Key) >= 0 {
+						return lo, false, hi, false, false, ErrStructure
+					}
+				}
+				bHi = m - 1
+			}
+		}
+		return lo, hasLo, hi, hasHi, false, nil
+	}
+
+	for _, st := range steppers {
+		t.Run(st.name, func(t *testing.T) {
+			corpora := sepCorpora()
+			// Add 4-byte tie + shared-prefix corpus and overflow-separator corpus (both without and with shared prefix!).
+			tieSeps := sepCorpus{Name: "shared-prefix-4b-ties"}
+			for i := 0; i < 25; i++ {
+				k := []byte(fmt.Sprintf("common/prefix/head4tie/%03d", i))
+				tieSeps.Seps = append(tieSeps.Seps, Sep{Key: k, Ptr: UnitID(0x2000 + i)})
+			}
+			corpora = append(corpora, tieSeps)
+
+			cfgOvf := testConfig(0)
+			cfgOvf.InlineT = 64
+			tt := cfgOvf.inlineT()
+			ovfPref := sepCorpus{Name: "shared-prefix-ovf"}
+			basePref := bytes.Repeat([]byte("p"), 16)
+			ovfPref.Seps = append(ovfPref.Seps, Sep{Key: append(bytes.Clone(basePref), "000"...), Ptr: 0x3000})
+			for i := 0; i < 6; i++ {
+				full := append(bytes.Clone(basePref), bytes.Repeat([]byte{byte('a' + i)}, tt-16+20)...)
+				ovfPref.Seps = append(ovfPref.Seps, Sep{
+					Key:    full,
+					Ptr:    UnitID(0x3100 + i),
+					KeyExt: &KeyExtentRef{Page: UnitID(0x900 + i), Len: uint32(len(full))},
+				})
+			}
+			ovfPref.Seps = append(ovfPref.Seps, Sep{Key: append(bytes.Clone(basePref), "zzz"...), Ptr: 0x3200})
+			corpora = append(corpora, ovfPref)
+			corpora = append(corpora, sepCorpus{Name: "empty"})
+
+			for _, corp := range corpora {
+				cfg := testConfig(0)
+				if corp.Name == "shared-prefix-ovf" {
+					cfg.InlineT = 64
+				}
+				page := make([]byte, cfg.PageSize)
+				n := st.b.Build(cfg, page, corp.Seps, p0)
+
+				// Differential equivalence across all child indices [-1 .. n+1] and multiple ancestor [lo, hi) intervals!
+				ovfResC := append(bytes.Repeat([]byte("p"), 16), bytes.Repeat([]byte{'c'}, tt-16)...)
+				ancestors := []struct {
+					lo    []byte
+					hasLo bool
+					hi    []byte
+					hasHi bool
+				}{
+					{nil, false, nil, false},
+					{[]byte("0"), true, []byte("~"), true},
+					{[]byte("common/prefix/"), true, []byte("common/prefix/~"), true},
+					{[]byte("common/prefix/head4tie/010"), true, []byte("common/prefix/head4tie/020"), true},
+					{[]byte("pppp"), true, []byte("pppppp"), true},                                           // shorter than 16-byte shared prefix
+					{[]byte("pppppppppppppppp"), true, []byte("q"), true},                                    // exact 16-byte shared prefix
+					{[]byte("pppppppppppppppp001"), true, []byte("ppppppppppppppppd"), true},                 // 16 < len(bound) < InlineT
+					{bytes.Clone(ovfResC), true, append(bytes.Clone(ovfResC), 'z'), true},                    // len(lo) == InlineT, len(hi) > InlineT (disarms)
+					{[]byte("pppppppppppppppp000"), true, bytes.Clone(ovfResC), true},                        // len(hi) == InlineT matching ovf resident prefix
+					{[]byte("pppppppppppppppp000"), true, append(bytes.Clone(ovfResC), "tail-ext"...), true}, // len(hi) > InlineT extending ovf resident prefix
+					{[]byte("zzzz"), true, nil, false},                                                       // violates lower ancestor bound
+					{nil, false, []byte("0000"), true},                                                       // violates upper ancestor bound
+				}
+				for _, anc := range ancestors {
+					for ci := -1; ci <= n+1; ci++ {
+						gotLo, gotHasLo, gotHi, gotHasHi, gotDisarm, gotErr := st.step(
+							cfg, page, ci,
+							bytes.Clone(anc.lo), anc.hasLo,
+							bytes.Clone(anc.hi), anc.hasHi,
+						)
+						wantLo, wantHasLo, wantHi, wantHasHi, wantDisarm, wantErr := refStep(
+							st.b, cfg, page, ci,
+							bytes.Clone(anc.lo), anc.hasLo,
+							bytes.Clone(anc.hi), anc.hasHi,
+						)
+						if (gotErr != nil) != (wantErr != nil) {
+							t.Fatalf("%s/%s ci=%d anc=[%q,%q): err=%v, wantErr=%v",
+								st.name, corp.Name, ci, anc.lo, anc.hi, gotErr, wantErr)
+						}
+						if gotErr != nil {
+							if !errors.Is(gotErr, ErrCorrupt) || !errors.Is(gotErr, ErrStructure) {
+								t.Fatalf("%s/%s ci=%d err=%v does not wrap ErrCorrupt+ErrStructure",
+									st.name, corp.Name, ci, gotErr)
+							}
+							continue
+						}
+						if gotDisarm != wantDisarm {
+							t.Fatalf("%s/%s ci=%d disarm=%v, want %v", st.name, corp.Name, ci, gotDisarm, wantDisarm)
+						}
+						if !gotDisarm {
+							if gotHasLo != wantHasLo || gotHasHi != wantHasHi ||
+								(gotHasLo && !bytes.Equal(gotLo, wantLo)) ||
+								(gotHasHi && !bytes.Equal(gotHi, wantHi)) {
+								t.Fatalf("%s/%s ci=%d got=(%q/%v, %q/%v), want=(%q/%v, %q/%v)",
+									st.name, corp.Name, ci, gotLo, gotHasLo, gotHi, gotHasHi, wantLo, wantHasLo, wantHi, wantHasHi)
+							}
+							// Direct DescendIdx routing oracle: every probe strictly inside [gotLo, gotHi)
+							// must route to separator index ci-1 with zero TailCompare invocations!
+							inFence := func(k []byte) bool {
+								if gotHasLo && bytes.Compare(k, gotLo) < 0 {
+									return false
+								}
+								if gotHasHi && bytes.Compare(k, gotHi) >= 0 {
+									return false
+								}
+								return true
+							}
+							checkProbe := func(pk []byte) {
+								if !inFence(pk) {
+									return
+								}
+								tcCalled := false
+								idx, _, derr := st.b.DescendIdx(cfg, page, pk, func(KeyExtentRef, []byte) int {
+									tcCalled = true
+									return 0
+								})
+								if derr != nil || tcCalled || idx != ci-1 {
+									t.Fatalf("%s/%s ci=%d armed [%q/%v, %q/%v) misrouted probe %q: idx=%d want=%d tc=%v err=%v",
+										st.name, corp.Name, ci, gotLo, gotHasLo, gotHi, gotHasHi, pk, idx, ci-1, tcCalled, derr)
+								}
+							}
+							if gotHasLo {
+								checkProbe(gotLo)
+								checkProbe(append(bytes.Clone(gotLo), 0))
+							} else {
+								checkProbe([]byte{})
+								checkProbe([]byte{0})
+							}
+							if gotHasHi && len(gotHi) > 0 && gotHi[len(gotHi)-1] > 0 {
+								pred := bytes.Clone(gotHi)
+								pred[len(pred)-1]--
+								checkProbe(pred)
+								checkProbe(append(pred, 0xff))
+							}
+							if !gotHasHi {
+								checkProbe([]byte{0xff, 0xff, 0xff, 0xff})
+							}
+							for _, s := range corp.Seps[:n] {
+								if s.KeyExt == nil {
+									checkProbe(s.Key)
+									checkProbe(append(bytes.Clone(s.Key), 0))
+								}
+							}
+						}
+					}
+				}
+			}
+
+			// Corrupt header / foreign page / out-of-order decision pivot negative controls:
+			cfg := testConfig(0)
+			page := make([]byte, cfg.PageSize)
+			var seps []Sep
+			for i := 0; i < 15; i++ {
+				seps = append(seps, Sep{Key: []byte(fmt.Sprintf("pfx/key-%02d", i)), Ptr: UnitID(100 + i)})
+			}
+			n := st.b.Build(cfg, page, seps, p0)
+			if n != 15 {
+				t.Fatalf("expected 15 seps, built %d", n)
+			}
+			// Positive control on childIdx=2:
+			if _, hasLo, _, hasHi, disarm, err := st.step(cfg, page, 2, nil, false, nil, false); err != nil || disarm || !hasLo || !hasHi {
+				t.Fatalf("positive control failed: hasLo=%v hasHi=%v disarm=%v err=%v", hasLo, hasHi, disarm, err)
+			}
+			// Foreign type byte:
+			badType := bytes.Clone(page)
+			badType[0] = PageLeafInterleaved
+			if _, _, _, _, _, err := st.step(cfg, badType, 2, nil, false, nil, false); !errors.Is(err, ErrStructure) {
+				t.Fatalf("foreign type accepted: %v", err)
+			}
+			// Reserved header ExtentCount non-zero:
+			badExt := bytes.Clone(page)
+			badExt[10] = 1
+			if _, _, _, _, _, err := st.step(cfg, badExt, 2, nil, false, nil, false); !errors.Is(err, ErrStructure) {
+				t.Fatalf("non-zero branch ExtentCount accepted: %v", err)
+			}
+			// Corrupt root binary-search pivot (m = 7 > childIdx = 2) so sep[7] < sep[2] (out-of-order pivot!):
+			badPivot := bytes.Clone(page)
+			switch st.b.Type() {
+			case PageBranchPlain:
+				off7, kl7, _ := plainRecord(cfg, badPivot, 7)
+				copy(badPivot[off7:off7+kl7], "pfx/key-00")
+			case PageBranchSegBase:
+				_, pLen, dirBase, hb, _, _, _, _ := segbDirAt(cfg, badPivot, head4Size)
+				off7, _ := segbSlotAt(badPivot, dirBase, 7)
+				suf := []byte("pfx/key-00")[pLen:]
+				copy(badPivot[hb+off7:], suf)
+				putHead4(badPivot[branchStart(cfg)+head4Size*7:], suf)
+			case PageBranchSegBuffer:
+				_, pLen, dirBase, hb, _, _, _, _ := segbDirAt(cfg, badPivot, 0)
+				off7, _ := segbSlotAt(badPivot, dirBase, 7)
+				suf := []byte("pfx/key-00")[pLen:]
+				copy(badPivot[hb+off7:], suf)
+			}
+			if _, _, _, _, _, err := st.step(cfg, badPivot, 2, nil, false, nil, false); !errors.Is(err, ErrStructure) {
+				t.Fatalf("%s accepted out-of-order root binary-search pivot m=7 < hi: err=%v", st.name, err)
+			}
+
+			// Left-of-child (m = 7 < childIdx-1 = 11 when childIdx = 12) pivot inversion (sep[7] > sep[11]):
+			badLeftPivot := bytes.Clone(page)
+			switch st.b.Type() {
+			case PageBranchPlain:
+				off7, kl7, _ := plainRecord(cfg, badLeftPivot, 7)
+				copy(badLeftPivot[off7:off7+kl7], "pfx/key-99")
+			case PageBranchSegBase:
+				_, pLen, dirBase, hb, _, _, _, _ := segbDirAt(cfg, badLeftPivot, head4Size)
+				off7, _ := segbSlotAt(badLeftPivot, dirBase, 7)
+				suf := []byte("pfx/key-99")[pLen:]
+				copy(badLeftPivot[hb+off7:], suf)
+				putHead4(badLeftPivot[branchStart(cfg)+head4Size*7:], suf)
+			case PageBranchSegBuffer:
+				_, pLen, dirBase, hb, _, _, _, _ := segbDirAt(cfg, badLeftPivot, 0)
+				off7, _ := segbSlotAt(badLeftPivot, dirBase, 7)
+				suf := []byte("pfx/key-99")[pLen:]
+				copy(badLeftPivot[hb+off7:], suf)
+			}
+			if _, _, _, _, _, err := st.step(cfg, badLeftPivot, 12, nil, false, nil, false); !errors.Is(err, ErrStructure) {
+				t.Fatalf("%s accepted out-of-order left pivot m=7 > lo (childIdx=12): err=%v", st.name, err)
+			}
+
+			// Pre-mutation atomicity check: when sep[childIdx] fails against incoming hi (or disarms),
+			// incoming lo's backing array must NOT be overwritten!
+			origLo := []byte("pfx/key-00")
+			loBacking := make([]byte, len(origLo), 64)
+			copy(loBacking, origLo)
+			tightHi := []byte("pfx/key-02") // sep[2] == "pfx/key-02" >= tightHi -> must fail!
+			if _, _, _, _, _, err := st.step(cfg, page, 2, loBacking, true, tightHi, true); !errors.Is(err, ErrStructure) {
+				t.Fatalf("%s accepted sep[childIdx] >= incoming hi: %v", st.name, err)
+			}
+			if !bytes.Equal(loBacking, origLo) {
+				t.Fatalf("%s mutated caller lo slice before failing upper bound check: got %q, want %q", st.name, loBacking, origLo)
+			}
+
+			// Layout-specific deep pivot & quiescence negative controls:
+			if st.b.Type() == PageBranchPlain {
+				// In Build, cell n-1 sits at CellTop (lowest cell offset), while cells 0..n-2 sit strictly higher.
+				// Raising CellTop by 1 byte leaves pivots m in 0..n-2 >= new CellTop while placing cell n-1 (childIdx-1 at ci=n) below CellTop!
+				badCellTopLast := bytes.Clone(page)
+				putCellTop(badCellTopLast, cellTop(page)+1)
+				if _, _, _, _, _, err := st.step(cfg, badCellTopLast, n, nil, false, nil, false); !errors.Is(err, ErrStructure) {
+					t.Fatalf("plain (ci=n) accepted cell n-1 below CellTop: %v", err)
+				}
+				// Conversely, moving cell 0 to dirEnd (< CellTop) tests childIdx at ci=0 without triggering pivots m > 0:
+				badCellTopFirst := bytes.Clone(page)
+				_, dirEnd, _, _ := plainDir(cfg, badCellTopFirst)
+				off0, kl0, _ := plainRecord(cfg, badCellTopFirst, 0)
+				copy(badCellTopFirst[dirEnd:dirEnd+kl0+8], badCellTopFirst[off0:off0+kl0+8])
+				le.PutUint16(badCellTopFirst[branchStart(cfg):], uint16(dirEnd))
+				if _, _, _, _, _, err := st.step(cfg, badCellTopFirst, 0, nil, false, nil, false); !errors.Is(err, ErrStructure) {
+					t.Fatalf("plain (ci=0) accepted cell 0 below CellTop: %v", err)
+				}
+			}
+
+			if st.b.Type() == PageBranchSegBase {
+				var tie4 []Sep
+				tie4 = append(tie4, Sep{Key: []byte("pfx/aaa0/00"), Ptr: 200})
+				for i := 1; i < 15; i++ {
+					tie4 = append(tie4, Sep{Key: []byte(fmt.Sprintf("pfx/tie4/%02d", i)), Ptr: UnitID(200 + i)})
+				}
+				tiePage := make([]byte, cfg.PageSize)
+				if st.b.Build(cfg, tiePage, tie4, p0) != 15 {
+					t.Fatal("failed to build tie4 page")
+				}
+				_, pLen, dirBase, hb, _, _, _, _ := segbDirAt(cfg, tiePage, head4Size)
+				if pLen != 4 {
+					t.Fatalf("expected 4-byte shared prefix on tie4 page, got pLen=%d", pLen)
+				}
+				for _, okCI := range []int{1, 2, 12} {
+					if _, _, _, _, disarm, err := st.step(cfg, tiePage, okCI, nil, false, nil, false); err != nil || disarm {
+						t.Fatalf("segregated tiePage positive control ci=%d failed: disarm=%v err=%v", okCI, disarm, err)
+					}
+				}
+				off7, _ := segbSlotAt(tiePage, dirBase, 7)
+
+				// Suffix "tie4/00" < sep[1]="tie4/01" and < sep[2]="tie4/02" while keeping SepHead "tie4":
+				// ci=1 exercises the (childIdx == 0 || loP < hiP) second tie loop (loP="aaa0" < hiP="tie4");
+				// ci=2 exercises the loP == hiP first tie loop!
+				badTieHi := bytes.Clone(tiePage)
+				copy(badTieHi[hb+off7:], []byte("pfx/tie4/00")[pLen:])
+				for _, failCI := range []int{1, 2} {
+					if _, _, _, _, _, err := st.step(cfg, badTieHi, failCI, nil, false, nil, false); !errors.Is(err, ErrStructure) {
+						t.Fatalf("segregated (ci=%d) accepted 4-byte-tie heap suffix inversion m=7 < hi: %v", failCI, err)
+					}
+				}
+
+				badTieLo := bytes.Clone(tiePage)
+				copy(badTieLo[hb+off7:], []byte("pfx/tie4/99")[pLen:]) // SepHead is still "tie4"!
+				if _, _, _, _, _, err := st.step(cfg, badTieLo, 12, nil, false, nil, false); !errors.Is(err, ErrStructure) {
+					t.Fatalf("segregated accepted 4-byte-tie heap suffix inversion m=7 > lo: %v", err)
+				}
+
+				badHeadMismatch := bytes.Clone(tiePage)
+				copy(badHeadMismatch[hb+off7:], []byte("pfx/XXXX/07")[pLen:]) // SepHead "tie4" != head4("XXXX/07")!
+				for _, failCI := range []int{1, 2} {
+					if _, _, _, _, _, err := st.step(cfg, badHeadMismatch, failCI, nil, false, nil, false); !errors.Is(err, ErrStructure) {
+						t.Fatalf("segregated (ci=%d) accepted SepHeads[7] != head4(suf): %v", failCI, err)
+					}
+				}
+
+				// Also exercise childIdx == 0 in the second tie loop (sep[0..13] share "tie4", sep[14] = "pfx/zzz0/99"):
+				var tie4Zero []Sep
+				for i := 0; i < 14; i++ {
+					tie4Zero = append(tie4Zero, Sep{Key: []byte(fmt.Sprintf("pfx/tie4/%02d", i+1)), Ptr: UnitID(300 + i)})
+				}
+				tie4Zero = append(tie4Zero, Sep{Key: []byte("pfx/zzz0/99"), Ptr: 314})
+				tieZeroPage := make([]byte, cfg.PageSize)
+				if st.b.Build(cfg, tieZeroPage, tie4Zero, p0) != 15 {
+					t.Fatal("failed to build tie4Zero page")
+				}
+				_, pLen0, dirBase0, hb0, _, _, _, _ := segbDirAt(cfg, tieZeroPage, head4Size)
+				if pLen0 != 4 {
+					t.Fatalf("expected pLen=4 on tieZeroPage, got %d", pLen0)
+				}
+				if _, _, _, _, disarm, err := st.step(cfg, tieZeroPage, 0, nil, false, nil, false); err != nil || disarm {
+					t.Fatalf("segregated tieZeroPage positive control ci=0 failed: disarm=%v err=%v", disarm, err)
+				}
+				off7z, _ := segbSlotAt(tieZeroPage, dirBase0, 7)
+				badZeroTie := bytes.Clone(tieZeroPage)
+				copy(badZeroTie[hb0+off7z:], []byte("pfx/tie4/00")[pLen0:])
+				if _, _, _, _, _, err := st.step(cfg, badZeroTie, 0, nil, false, nil, false); !errors.Is(err, ErrStructure) {
+					t.Fatalf("segregated (ci=0) accepted 4-byte-tie heap suffix inversion m=7 < sep[0]: %v", err)
+				}
+			}
+
+			// Interior overflow decision-pivot controls across ALL 3 layouts (0x03, 0x04, 0x05),
+			// including 4-byte post-prefix SepHeads ties on 0x04:
+			{
+				cfgTO := testConfig(0)
+				cfgTO.InlineT = 64
+				it := cfgTO.inlineT()
+				mkOvfTie := func(tag string) []byte {
+					base := fmt.Appendf(nil, "pfx/tie4/%s/", tag)
+					return append(base, bytes.Repeat([]byte("x"), it+20-len(base))...)
+				}
+				var ovfTieSeps []Sep
+				ovfTieSeps = append(ovfTieSeps,
+					Sep{Key: []byte("pfx/aaa0/00"), Ptr: 500},
+					Sep{Key: []byte("pfx/tie4/01"), Ptr: 501},
+					Sep{Key: []byte("pfx/tie4/02"), Ptr: 502},
+				)
+				for i := 3; i <= 11; i++ {
+					k := mkOvfTie(fmt.Sprintf("%02d", i))
+					ovfTieSeps = append(ovfTieSeps, Sep{
+						Key:    k,
+						Ptr:    UnitID(500 + i),
+						KeyExt: &KeyExtentRef{Page: UnitID(900 + i), Len: uint32(len(k))},
+					})
+				}
+				ovfTieSeps = append(ovfTieSeps,
+					Sep{Key: []byte("pfx/tie4/12"), Ptr: 512},
+					Sep{Key: []byte("pfx/tie4/13"), Ptr: 513},
+					Sep{Key: []byte("pfx/zzz0/99"), Ptr: 514},
+				)
+				toPage := make([]byte, cfgTO.PageSize)
+				if st.b.Build(cfgTO, toPage, ovfTieSeps, p0) != 15 {
+					t.Fatalf("%s failed to build ovfTieSeps", st.name)
+				}
+				for _, okCI := range []int{1, 2, 13} {
+					if _, _, _, _, disarm, err := st.step(cfgTO, toPage, okCI, nil, false, nil, false); err != nil || disarm {
+						t.Fatalf("%s ovfTieSeps positive control ci=%d failed: disarm=%v err=%v", st.name, okCI, disarm, err)
+					}
+				}
+
+				overwriteOvfPivot7 := func(src []byte, newResPrefix []byte, keepHead4 bool) []byte {
+					dst := bytes.Clone(src)
+					switch st.b.Type() {
+					case PageBranchPlain:
+						off7, kl7, _ := plainRecord(cfgTO, dst, 7)
+						copy(dst[off7:off7+kl7], newResPrefix[:kl7])
+					case PageBranchSegBase:
+						_, pLen, dirBase, hb, _, _, _, _ := segbDirAt(cfgTO, dst, head4Size)
+						off7, _ := segbSlotAt(dst, dirBase, 7)
+						suf := newResPrefix[pLen:it]
+						copy(dst[hb+off7:], suf)
+						if !keepHead4 {
+							putHead4(dst[branchStart(cfgTO)+head4Size*7:], suf)
+						}
+					case PageBranchSegBuffer:
+						_, pLen, dirBase, hb, _, _, _, _ := segbDirAt(cfgTO, dst, 0)
+						off7, _ := segbSlotAt(dst, dirBase, 7)
+						copy(dst[hb+off7:], newResPrefix[pLen:it])
+					}
+					return dst
+				}
+
+				// 1. Out-of-order right overflow pivot m=7 < sep[1] / sep[2]:
+				badOvfRight := overwriteOvfPivot7(toPage, mkOvfTie("00"), true)
+				for _, failCI := range []int{1, 2} {
+					if _, _, _, _, _, err := st.step(cfgTO, badOvfRight, failCI, nil, false, nil, false); !errors.Is(err, ErrStructure) {
+						t.Fatalf("%s (ci=%d) accepted out-of-order right overflow pivot m=7: %v", st.name, failCI, err)
+					}
+				}
+				// 2. Out-of-order left overflow pivot m=7 > sep[12] (at ci=13):
+				badOvfLeft := overwriteOvfPivot7(toPage, mkOvfTie("99"), true)
+				if _, _, _, _, _, err := st.step(cfgTO, badOvfLeft, 13, nil, false, nil, false); !errors.Is(err, ErrStructure) {
+					t.Fatalf("%s (ci=13) accepted out-of-order left overflow pivot m=7: %v", st.name, err)
+				}
+				// 3. On 0x04, overflow pivot SepHeads[7] ("tie4") != head4(suf) ("XXXX"):
+				if st.b.Type() == PageBranchSegBase {
+					badOvfHead := overwriteOvfPivot7(toPage, append([]byte("pfx/XXXX/07/"), bytes.Repeat([]byte("x"), it)...), true)
+					for _, failCI := range []int{1, 2, 13} {
+						if _, _, _, _, _, err := st.step(cfgTO, badOvfHead, failCI, nil, false, nil, false); !errors.Is(err, ErrStructure) {
+							t.Fatalf("segregated (ci=%d) accepted overflow pivot SepHeads[7] != head4(suf): %v", failCI, err)
+						}
+					}
+				}
+				// 4. Unmarked >InlineT bounding separator sharing m=7's full T-byte resident prefix -> must disarm (disarm=true, err=nil)!
+				ovf7Res := mkOvfTie("07")[:it]
+				disarmRightSeps := slices.Clone(ovfTieSeps)
+				disarmRightSeps[2] = Sep{Key: append(bytes.Clone(ovf7Res), "00"...), Ptr: 502} // unmarked len > it!
+				disarmRightPage := make([]byte, cfgTO.PageSize)
+				if st.b.Build(cfgTO, disarmRightPage, disarmRightSeps, p0) != 15 {
+					t.Fatalf("%s failed to build disarmRightPage", st.name)
+				}
+				if _, _, _, _, disarm, err := st.step(cfgTO, disarmRightPage, 2, nil, false, nil, false); err != nil || !disarm {
+					t.Fatalf("%s (ci=2) right overflow pivot tie past T did not disarm: disarm=%v err=%v", st.name, disarm, err)
+				}
+				disarmLeftSeps := slices.Clone(ovfTieSeps)
+				disarmLeftSeps[12] = Sep{Key: append(bytes.Clone(ovf7Res), "zz"...), Ptr: 512} // unmarked len > it!
+				disarmLeftPage := make([]byte, cfgTO.PageSize)
+				if st.b.Build(cfgTO, disarmLeftPage, disarmLeftSeps, p0) != 15 {
+					t.Fatalf("%s failed to build disarmLeftPage", st.name)
+				}
+				if _, _, _, _, disarm, err := st.step(cfgTO, disarmLeftPage, 13, nil, false, nil, false); err != nil || !disarm {
+					t.Fatalf("%s (ci=13) left overflow pivot tie past T did not disarm: disarm=%v err=%v", st.name, disarm, err)
+				}
+			}
+
+			if st.b.Type() == PageBranchSegBuffer {
+				bb := BranchBuffered{}
+				cfgFenced := testConfig(0)
+				cfgFenced.BufferFence = true
+				cfgFenced.SpillDepth = 2
+				for _, empty := range []bool{true, false} {
+					qPage := make([]byte, cfgFenced.PageSize)
+					if empty {
+						bb.Build(cfgFenced, qPage, nil, p0)
+					} else {
+						bb.Build(cfgFenced, qPage, seps, p0)
+					}
+					ci := 0
+					if !empty {
+						ci = 2
+					}
+					if _, _, _, _, disarm, err := StepBufferedChildFence(cfgFenced, qPage, ci, nil, false, nil, false); err != nil || disarm {
+						t.Fatalf("quiescent fenced 0x05 (empty=%v) rejected: disarm=%v err=%v", empty, disarm, err)
+					}
+					withMsg := bytes.Clone(qPage)
+					ok, err := bb.AppendMessage(cfgFenced, withMsg, Msg{Op: 1, Key: []byte("pfx/key-02"), Val: []byte("v")})
+					if err != nil || !ok {
+						t.Fatalf("AppendMessage failed: ok=%v err=%v", ok, err)
+					}
+					if _, _, _, _, _, err := StepBufferedChildFence(cfgFenced, withMsg, ci, nil, false, nil, false); !errors.Is(err, ErrStructure) {
+						t.Fatalf("StepBufferedChildFence (empty=%v) accepted non-quiescent buffered message run: %v", empty, err)
+					}
+					for _, badBit := range []byte{flagBufferSidecar, flagFenceArmed, flagSubtreeBuffered, 0x80} {
+						badFlags := bytes.Clone(qPage)
+						badFlags[1] |= badBit
+						if _, _, _, _, _, err := StepBufferedChildFence(cfgFenced, badFlags, ci, nil, false, nil, false); !errors.Is(err, ErrStructure) {
+							t.Fatalf("StepBufferedChildFence (empty=%v) accepted flag bit %#x: %v", empty, badBit, err)
+						}
+					}
+					g, winOK, err := bufGeometry(cfgFenced, qPage)
+					if err != nil || !winOK {
+						t.Fatalf("bufGeometry: ok=%v err=%v", winOK, err)
+					}
+					badFenceLen := bytes.Clone(qPage)
+					badFenceLen[g.fenceOff()] = fenceLen + 1
+					if _, _, _, _, _, err := StepBufferedChildFence(cfgFenced, badFenceLen, ci, nil, false, nil, false); !errors.Is(err, ErrStructure) {
+						t.Fatalf("StepBufferedChildFence (empty=%v) accepted fence MinLen > 24: %v", empty, err)
+					}
+					badTrailer := bytes.Clone(qPage)
+					le.PutUint16(badTrailer[g.hi-2:], 5)
+					if _, _, _, _, _, err := StepBufferedChildFence(cfgFenced, badTrailer, ci, nil, false, nil, false); !errors.Is(err, ErrStructure) {
+						t.Fatalf("StepBufferedChildFence (empty=%v) accepted non-zero run trailer bytes: %v", empty, err)
+					}
+				}
+			}
+		})
 	}
 }

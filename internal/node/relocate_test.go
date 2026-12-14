@@ -2,6 +2,7 @@ package node
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"testing"
@@ -390,6 +391,132 @@ func TestLeafExtentWalksRefuseForeign(t *testing.T) {
 			if !bytes.Equal(page, snap) {
 				t.Fatalf("%#x's refused walk mutated a %#x page", other.Type(), owner.Type())
 			}
+		}
+	}
+}
+
+func TestSepExtentWalksInlineSpanAndCellBounds(t *testing.T) {
+	cfg := testConfig(0)
+	seps := []Sep{
+		{Key: []byte("alpha"), Ptr: 10},
+		{Key: []byte("bravo"), Ptr: 20},
+		{Key: []byte("charlie"), Ptr: 30},
+	}
+
+	// 1. BranchPlain (0x03): inline cell off < dirEnd and off + kl + 8 > ce rejected by SepExtentRefs & RemapSepExtents.
+	plain := BranchPlain{}
+	pPage := make([]byte, cfg.PageSize)
+	if plain.Build(cfg, pPage, seps, 1) != 3 {
+		t.Fatal("BranchPlain.Build failed")
+	}
+	if err := plain.SepExtentRefs(cfg, pPage, func(KeyExtentRef) {}); err != nil {
+		t.Fatalf("BranchPlain positive control failed: %v", err)
+	}
+	bs := branchStart(cfg)
+	_, dirEnd, ce, _ := plainDir(cfg, pPage)
+
+	badLow := bytes.Clone(pPage)
+	le.PutUint16(badLow[bs+plainDirEntry*1:], uint16(dirEnd-1))
+	if err := plain.SepExtentRefs(cfg, badLow, func(KeyExtentRef) {}); !errors.Is(err, ErrStructure) {
+		t.Fatalf("BranchPlain.SepExtentRefs accepted off < dirEnd: %v", err)
+	}
+	if _, err := plain.RemapSepExtents(cfg, badLow, func(id UnitID) (UnitID, bool) { return id, false }); !errors.Is(err, ErrStructure) {
+		t.Fatalf("BranchPlain.RemapSepExtents accepted off < dirEnd: %v", err)
+	}
+
+	badHigh := bytes.Clone(pPage)
+	_, kl1, _ := plainRecord(cfg, badHigh, 1)
+	le.PutUint16(badHigh[bs+plainDirEntry*1:], uint16(ce-(kl1+8)+1))
+	if err := plain.SepExtentRefs(cfg, badHigh, func(KeyExtentRef) {}); !errors.Is(err, ErrStructure) {
+		t.Fatalf("BranchPlain.SepExtentRefs accepted off+kl+8 > ce: %v", err)
+	}
+	if _, err := plain.RemapSepExtents(cfg, badHigh, func(id UnitID) (UnitID, bool) { return id, false }); !errors.Is(err, ErrStructure) {
+		t.Fatalf("BranchPlain.RemapSepExtents accepted off+kl+8 > ce: %v", err)
+	}
+
+	// 2. BranchSegregated (0x04) & BranchBuffered (0x05): inline slot off > end and end > heapEnd rejected.
+	type segbWalker interface {
+		branch
+		SepExtentRefs(c *Config, page []byte, keyExt func(KeyExtentRef)) error
+		RemapSepExtents(c *Config, page []byte, remap func(UnitID) (UnitID, bool)) (int, error)
+	}
+	for _, tc := range []struct {
+		name       string
+		b          segbWalker
+		headStride int
+	}{
+		{"segregated", BranchSegregated{}, head4Size},
+		{"buffered", BranchBuffered{}, 0},
+	} {
+		sPage := make([]byte, cfg.PageSize)
+		if tc.b.Build(cfg, sPage, seps, 1) != 3 {
+			t.Fatalf("%s Build failed", tc.name)
+		}
+		if err := tc.b.SepExtentRefs(cfg, sPage, func(KeyExtentRef) {}); err != nil {
+			t.Fatalf("%s positive control failed: %v", tc.name, err)
+		}
+		_, _, dirBase, _, _, _, _, _ := segbDirAt(cfg, sPage, tc.headStride)
+
+		// Verify end > heapEnd is caught immediately on slot 1 BEFORE slot 2 is ever visited:
+		// make slot 0 a valid overflow separator (so RemapSepExtents/SepExtentRefs would invoke the callback on slot 0,
+		// and if slot 1's end > heapEnd were not checked at slot 1, slot 2 with valid-looking marked cut would also fire!).
+		cfgOvf := testConfig(0)
+		cfgOvf.InlineT = 64
+		it := cfgOvf.inlineT()
+		ovfKey2 := append(bytes.Repeat([]byte("z"), it), "tail2"...)
+		mixedSeps := []Sep{
+			{Key: []byte("aaa"), Ptr: 10},
+			{Key: []byte("mmm"), Ptr: 20},
+			{Key: ovfKey2, Ptr: 30, KeyExt: &KeyExtentRef{Page: 303, Len: uint32(len(ovfKey2))}},
+		}
+		mPage := make([]byte, cfgOvf.PageSize)
+		if tc.b.Build(cfgOvf, mPage, mixedSeps, 1) != 3 {
+			t.Fatalf("%s mixed Build failed", tc.name)
+		}
+		_, _, mDirBase, mHB, mHeapEnd, _, _, _ := segbDirAt(cfgOvf, mPage, tc.headStride)
+		mPLen := pagePrefix(mPage)
+		// Craft slot 1 as a marked overflow separator whose span [off1, end1) straddles mHeapEnd
+		// (off1 = mHeapEnd - (it - mPLen), end1 = mHeapEnd + keyExtSize > mHeapEnd) with a forged
+		// KeyExtentRef at mHB+mHeapEnd (outside the suffix heap!). Without the per-slot end > heapEnd
+		// guard, slot 1 would invoke the callback (and RemapSepExtents would overwrite 8 bytes past
+		// DataEnd in-place!) before slot 2 detects off2 > mHeapEnd.
+		badEnd := bytes.Clone(mPage)
+		forgedOff1 := mHeapEnd - (it - mPLen)
+		forgedEnd1 := mHeapEnd + keyExtSize
+		putKeyExt(badEnd[mHB+mHeapEnd:], KeyExtentRef{Page: 999, Len: uint32(it + 10)})
+		le.PutUint16(badEnd[mDirBase+2*1:], uint16(forgedOff1|ovfMark))
+		le.PutUint16(badEnd[mDirBase+2*2:], uint16(forgedEnd1|ovfMark))
+		var seenPages []UnitID
+		if err := tc.b.SepExtentRefs(cfgOvf, badEnd, func(ke KeyExtentRef) { seenPages = append(seenPages, ke.Page) }); !errors.Is(err, ErrStructure) {
+			t.Fatalf("%s SepExtentRefs accepted overflow end > heapEnd: %v", tc.name, err)
+		}
+		for _, pg := range seenPages {
+			if pg == 999 || pg == 303 {
+				t.Fatalf("%s SepExtentRefs visited out-of-heap extent %d before rejecting end > heapEnd!", tc.name, pg)
+			}
+		}
+		beforeRemap := bytes.Clone(badEnd)
+		if _, err := tc.b.RemapSepExtents(cfgOvf, badEnd, func(id UnitID) (UnitID, bool) {
+			if id == 999 {
+				return 7777, true
+			}
+			return id, false
+		}); !errors.Is(err, ErrStructure) {
+			t.Fatalf("%s RemapSepExtents accepted overflow end > heapEnd: %v", tc.name, err)
+		}
+		if !bytes.Equal(badEnd[mHB+mHeapEnd:mHB+mHeapEnd+keyExtSize], beforeRemap[mHB+mHeapEnd:mHB+mHeapEnd+keyExtSize]) {
+			t.Fatalf("%s RemapSepExtents overwrote bytes past DataEnd on corrupt slot 1!", tc.name)
+		}
+
+		// Reversed interior offset (slot 1 > slot 2, both <= heapEnd) -> off > end!
+		badOrder := bytes.Clone(sPage)
+		off2, _ := segbSlotAt(badOrder, dirBase, 2)
+		le.PutUint16(badOrder[dirBase+2*1:], uint16(off2+1))
+		if err := tc.b.SepExtentRefs(cfg, badOrder, func(KeyExtentRef) {}); !errors.Is(err, ErrStructure) {
+			t.Fatalf("%s SepExtentRefs accepted inline off > end: %v", tc.name, err)
+		}
+		if _, err := tc.b.RemapSepExtents(cfg, badOrder, func(id UnitID) (UnitID, bool) { return id, false }); !errors.Is(err, ErrStructure) {
+			t.Fatalf("%s RemapSepExtents accepted inline off > end: %v", tc.name, err)
 		}
 	}
 }

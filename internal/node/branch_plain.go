@@ -401,3 +401,148 @@ func (l BranchPlain) SepAt(c *Config, page []byte, i int, kb *[]byte) (Sep, erro
 	s.Ptr = UnitID(le.Uint64(page[pos:]))
 	return s, nil
 }
+
+// StepPlainChildFence validates one BranchPlain (0x03) level routed to
+// childIdx in [0, SepCount(page)] against incoming ancestor bounds [lo, hi)
+// in a single header/directory pass without Sep allocations or scratch copies.
+// lo and hi are caller-owned scratch/bound slices reused via [:0] on non-disarm
+// success; they must have disjoint backing arrays and must not alias page.
+func StepPlainChildFence(
+	c *Config,
+	page []byte,
+	childIdx int,
+	lo []byte, hasLo bool,
+	hi []byte, hasHi bool,
+) ([]byte, bool, []byte, bool, bool, error) {
+	if len(page) < c.PageSize || !owns(page, PageBranchPlain) || page[1] != 0 || pageAux(page) != 0 || ExtentCount(page) != 0 {
+		return lo, false, hi, false, false, errPlainShp
+	}
+	n, dirEnd, ce, ok := plainDir(c, page)
+	if !ok {
+		return lo, false, hi, false, false, errPlainDir
+	}
+	if childIdx < 0 || childIdx > n {
+		return lo, false, hi, false, false, errFenceOrder
+	}
+	top := cellTop(page)
+	if n == 0 {
+		if top != 0 || pageDataEnd(page) != dirEnd {
+			return lo, false, hi, false, false, errPlainShp
+		}
+		return lo, hasLo, hi, hasHi, false, nil
+	}
+	if pageDataEnd(page) != dirEnd || top < dirEnd || top > ce {
+		return lo, false, hi, false, false, errPlainShp
+	}
+	var newLo, newHi []byte
+	if childIdx > 0 {
+		off, kl, ovf, cellOK := plainCell(c, page, childIdx-1, top, ce)
+		if !cellOK {
+			return lo, false, hi, false, false, errPlainCell
+		}
+		key := page[off : off+kl]
+		if ovf {
+			if hasLo {
+				if _, ok := OvfSepMustBeGreater(key, lo); !ok {
+					return lo, false, hi, false, false, errFenceOrder
+				}
+			}
+			if hasHi {
+				if _, ok := OvfSepMustBeLess(key, hi); !ok {
+					return lo, false, hi, false, false, errFenceOrder
+				}
+			}
+			return lo, false, hi, false, true, nil
+		}
+		if kl == 0 ||
+			(hasLo && bytes.Compare(key, lo) < 0) ||
+			(hasHi && bytes.Compare(key, hi) >= 0) {
+			return lo, false, hi, false, false, errFenceOrder
+		}
+		newLo = key
+	}
+	if childIdx < n {
+		off, kl, ovf, cellOK := plainCell(c, page, childIdx, top, ce)
+		if !cellOK {
+			return lo, false, hi, false, false, errPlainCell
+		}
+		key := page[off : off+kl]
+		if ovf {
+			if childIdx > 0 {
+				if _, ok := OvfSepMustBeGreater(key, newLo); !ok {
+					return lo, false, hi, false, false, errFenceOrder
+				}
+			} else if hasLo {
+				if _, ok := OvfSepMustBeGreater(key, lo); !ok {
+					return lo, false, hi, false, false, errFenceOrder
+				}
+			}
+			if hasHi {
+				if _, ok := OvfSepMustBeLess(key, hi); !ok {
+					return lo, false, hi, false, false, errFenceOrder
+				}
+			}
+			return lo, false, hi, false, true, nil
+		}
+		if kl == 0 ||
+			(childIdx > 0 && bytes.Compare(key, newLo) <= 0) ||
+			(childIdx == 0 && hasLo && bytes.Compare(key, lo) <= 0) ||
+			(hasHi && bytes.Compare(key, hi) >= 0) {
+			return lo, false, hi, false, false, errFenceOrder
+		}
+		newHi = key
+	}
+	for bLo, bHi := 0, n-1; bLo <= bHi; {
+		m := int(uint(bLo+bHi) >> 1)
+		if m < childIdx {
+			if m < childIdx-1 {
+				off, kl, ovf, cellOK := plainCell(c, page, m, top, ce)
+				if !cellOK {
+					return lo, false, hi, false, false, errPlainCell
+				}
+				mKey := page[off : off+kl]
+				if ovf {
+					disarm, ok := OvfSepMustBeLess(mKey, newLo)
+					if !ok {
+						return lo, false, hi, false, false, errFenceOrder
+					}
+					if disarm {
+						return lo, false, hi, false, true, nil
+					}
+				} else if kl == 0 || bytes.Compare(mKey, newLo) >= 0 {
+					return lo, false, hi, false, false, errFenceOrder
+				}
+			}
+			bLo = m + 1
+		} else {
+			if m > childIdx {
+				off, kl, ovf, cellOK := plainCell(c, page, m, top, ce)
+				if !cellOK {
+					return lo, false, hi, false, false, errPlainCell
+				}
+				mKey := page[off : off+kl]
+				if ovf {
+					disarm, ok := OvfSepMustBeGreater(mKey, newHi)
+					if !ok {
+						return lo, false, hi, false, false, errFenceOrder
+					}
+					if disarm {
+						return lo, false, hi, false, true, nil
+					}
+				} else if kl == 0 || bytes.Compare(newHi, mKey) >= 0 {
+					return lo, false, hi, false, false, errFenceOrder
+				}
+			}
+			bHi = m - 1
+		}
+	}
+	if childIdx > 0 {
+		lo = append(lo[:0], newLo...)
+		hasLo = true
+	}
+	if childIdx < n {
+		hi = append(hi[:0], newHi...)
+		hasHi = true
+	}
+	return lo, hasLo, hi, hasHi, false, nil
+}
