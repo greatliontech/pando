@@ -286,70 +286,120 @@ func (l BranchPlain) Validate(c *Config, page []byte) error {
 	if pageDataEnd(page) != dirEnd || top < dirEnd || top > ce {
 		return errPlainShp
 	}
-	regionLen := ce - top
-	if regionLen > UnitSize {
-		return validatePlainCellsLarge(c, page, n, top, ce, regionLen)
+	return validatePlainCells(c, page, n, top, ce)
+}
+
+func readPlainValidatedCell(c *Config, page, dir []byte, i, top, ce int, it *int) (off, sz int, ok bool) {
+	rec := le.Uint32(dir[plainDirEntry*i:])
+	off = int(uint16(rec))
+	raw := int(rec >> 16)
+	if raw&ovfMark == 0 {
+		sz = raw + 8
+		if off < top || sz > ce-off {
+			return 0, 0, false
+		}
+		return off, sz, true
 	}
-	var small [UnitSize / 8]byte
-	return validatePlainCells(c, page, n, top, ce, regionLen, small[:(regionLen+7)/8])
+	t := *it
+	if t == 0 {
+		t = c.inlineT()
+		*it = t
+	}
+	kl := raw &^ ovfMark
+	sz = kl + keyExtSize + 8
+	if kl != t || off < top || sz > ce-off || getKeyExt(page[off+kl:]).Len <= uint32(t) {
+		return 0, 0, false
+	}
+	return off, sz, true
 }
 
-//go:noinline
-func validatePlainCellsLarge(c *Config, page []byte, n, top, ce, regionLen int) error {
-	var large [MaxPageSize / 8]byte
-	return validatePlainCells(c, page, n, top, ce, regionLen, large[:(regionLen+7)/8])
-}
-
-func validatePlainCells(c *Config, page []byte, n, top, ce, regionLen int, used []byte) error {
-	total := 0
+func validatePlainCells(c *Config, page []byte, n, top, ce int) error {
+	bs := branchStart(c)
+	dir := page[bs : bs+plainDirEntry*n]
+	it := 0
+	curCe := ce
 	for i := 0; i < n; i++ {
-		off, kl, ovf, ok := plainCell(c, page, i, top, ce)
+		off, sz, ok := readPlainValidatedCell(c, page, dir, i, top, ce, &it)
 		if !ok {
 			return errPlainCell
 		}
-		sz := kl + 8
-		if ovf {
-			sz += keyExtSize
+		end := off + sz
+		if end == curCe {
+			curCe = off
+			continue
 		}
-		if !markPlainSpan(used, off-top, off-top+sz) {
+		if end > curCe {
 			return errPlainShp
 		}
-		total += sz
+		remLen := curCe - top
+		if remLen > UnitSize {
+			return validatePlainCellsLarge64(c, page, dir, i, n, top, ce, curCe, remLen, off, end, sz, it)
+		}
+		var small [UnitSize / 64]uint64
+		return validatePlainCellsTail64(c, page, dir, i, n, top, ce, curCe, remLen, off, end, sz, it, small[:(remLen+63)>>6])
 	}
-	if total != regionLen {
+	if curCe != top {
 		return errPlainShp
 	}
 	return nil
 }
 
-func markPlainSpan(used []byte, lo, hi int) bool {
-	loByte, loBit := lo>>3, uint(lo&7)
-	hiByte, hiBit := hi>>3, uint(hi&7)
-	if loByte == hiByte {
-		mask := byte((1 << hiBit) - (1 << loBit))
-		if used[loByte]&mask != 0 {
+//go:noinline
+func validatePlainCellsLarge64(c *Config, page, dir []byte, i, n, top, ce, curCe, remLen, off, end, sz, it int) error {
+	var large [MaxPageSize / 64]uint64
+	return validatePlainCellsTail64(c, page, dir, i, n, top, ce, curCe, remLen, off, end, sz, it, large[:(remLen+63)>>6])
+}
+
+func validatePlainCellsTail64(c *Config, page, dir []byte, i, n, top, ce, curCe, remLen, off, end, sz, it int, used []uint64) error {
+	if !markPlainSpan64(used, off-top, end-top) {
+		return errPlainShp
+	}
+	remTotal := sz
+	for j := i + 1; j < n; j++ {
+		offJ, szJ, ok := readPlainValidatedCell(c, page, dir, j, top, ce, &it)
+		if !ok {
+			return errPlainCell
+		}
+		endJ := offJ + szJ
+		if endJ > curCe || !markPlainSpan64(used, offJ-top, endJ-top) {
+			return errPlainShp
+		}
+		remTotal += szJ
+	}
+	if remTotal != remLen {
+		return errPlainShp
+	}
+	return nil
+}
+
+func markPlainSpan64(used []uint64, lo, hi int) bool {
+	loWord, loBit := lo>>6, uint(lo&63)
+	hiWord, hiBit := hi>>6, uint(hi&63)
+	if loWord == hiWord {
+		mask := (uint64(1) << hiBit) - (uint64(1) << loBit)
+		if used[loWord]&mask != 0 {
 			return false
 		}
-		used[loByte] |= mask
+		used[loWord] |= mask
 		return true
 	}
-	firstMask := byte(0xff << loBit)
-	if used[loByte]&firstMask != 0 {
+	firstMask := ^uint64(0) << loBit
+	if used[loWord]&firstMask != 0 {
 		return false
 	}
-	used[loByte] |= firstMask
-	for b := loByte + 1; b < hiByte; b++ {
-		if used[b] != 0 {
+	used[loWord] |= firstMask
+	for w := loWord + 1; w < hiWord; w++ {
+		if used[w] != 0 {
 			return false
 		}
-		used[b] = 0xff
+		used[w] = ^uint64(0)
 	}
 	if hiBit != 0 {
-		lastMask := byte((1 << hiBit) - 1)
-		if used[hiByte]&lastMask != 0 {
+		lastMask := (uint64(1) << hiBit) - 1
+		if used[hiWord]&lastMask != 0 {
 			return false
 		}
-		used[hiByte] |= lastMask
+		used[hiWord] |= lastMask
 	}
 	return true
 }

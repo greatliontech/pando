@@ -411,13 +411,13 @@ func (l BranchBuffered) Children(c *Config, page []byte, f func(UnitID)) error {
 	return segbChildren(c, page, l.Type(), 0, f)
 }
 
-func segbAppendChildren(c *Config, page []byte, want byte, headStride int, dst []UnitID) ([]UnitID, error) {
+func segbAppendChildren(c *Config, page []byte, want byte, headStride int, dst []UnitID) ([]UnitID, bool, error) {
 	if !owns(page, want) {
-		return dst, nil
+		return dst, false, nil
 	}
-	n, p, _, _, _, ptrBase, ce, ok := segbDirAt(c, page, headStride)
+	n, p, dirBase, _, _, ptrBase, ce, ok := segbDirAt(c, page, headStride)
 	if !ok {
-		return dst, errSegbLayout
+		return dst, true, errSegbLayout
 	}
 	base := len(dst)
 	total := 1 + n
@@ -434,20 +434,22 @@ func segbAppendChildren(c *Config, page []byte, want byte, headStride int, dst [
 	for i := 0; i < n; i++ {
 		out[i+1] = UnitID(le.Uint64(ptrs[8*i:]))
 	}
-	return dst, nil
+	return dst, segbHasMarked(page, dirBase, n), nil
 }
 
 // AppendChildren appends Ptr0 followed by each separator's child pointer in
 // separator order to dst without materializing separator keys or invoking
 // per-child closures. On error, dst's original prefix is returned intact.
 func (l BranchSegregated) AppendChildren(c *Config, page []byte, dst []UnitID) ([]UnitID, error) {
-	return segbAppendChildren(c, page, l.Type(), head4Size, dst)
+	out, _, err := segbAppendChildren(c, page, l.Type(), head4Size, dst)
+	return out, err
 }
 
 // AppendChildren appends Ptr0 followed by each separator's child pointer in
 // separator order to dst; buffer state is untouched.
 func (l BranchBuffered) AppendChildren(c *Config, page []byte, dst []UnitID) ([]UnitID, error) {
-	return segbAppendChildren(c, page, l.Type(), 0, dst)
+	out, _, err := segbAppendChildren(c, page, l.Type(), 0, dst)
+	return out, err
 }
 
 // plainVisitSepRefs walks the plain branch's separator ref offsets.
@@ -529,12 +531,17 @@ func (l BranchPlain) RemapSepExtents(c *Config, page []byte, remap func(UnitID) 
 // separator order to dst, rolling dst back to its entry length on any corrupt
 // cell or directory.
 func (l BranchPlain) AppendChildren(c *Config, page []byte, dst []UnitID) ([]UnitID, error) {
-	if !owns(page, l.Type()) {
-		return dst, nil
+	out, _, err := plainAppendChildren(c, page, dst)
+	return out, err
+}
+
+func plainAppendChildren(c *Config, page []byte, dst []UnitID) ([]UnitID, bool, error) {
+	if !owns(page, PageBranchPlain) {
+		return dst, false, nil
 	}
 	n, dirEnd, ce, ok := plainDir(c, page)
 	if !ok {
-		return dst, errPlainDir
+		return dst, true, errPlainDir
 	}
 	base := len(dst)
 	total := 1 + n
@@ -547,14 +554,54 @@ func (l BranchPlain) AppendChildren(c *Config, page []byte, dst []UnitID) ([]Uni
 	}
 	out := dst[base : base+total]
 	out[0] = ptr0(c, page)
+	bs := branchStart(c)
+	dir := page[bs:dirEnd]
+	it := 0
+	hasMarked := false
 	for i := 0; i < n; i++ {
-		ptr, ok := plainPtrAt(c, page, i, dirEnd, ce)
-		if !ok {
-			return dst[:base], errPlainCell
+		rec := le.Uint32(dir[plainDirEntry*i:])
+		off := int(uint16(rec))
+		raw := int(rec >> 16)
+		if raw&ovfMark == 0 {
+			pos := off + raw
+			if off < dirEnd || pos+8 > ce {
+				return dst[:base], true, errPlainCell
+			}
+			out[i+1] = UnitID(le.Uint64(page[pos:]))
+			continue
 		}
-		out[i+1] = ptr
+		hasMarked = true
+		if it == 0 {
+			it = c.inlineT()
+		}
+		kl := raw &^ ovfMark
+		pos := off + kl + keyExtSize
+		if kl != it || off < dirEnd || pos+8 > ce || getKeyExt(page[off+kl:]).Len <= uint32(it) {
+			return dst[:base], true, errPlainCell
+		}
+		out[i+1] = UnitID(le.Uint64(page[pos:]))
 	}
-	return dst, nil
+	return dst, hasMarked, nil
+}
+
+// AppendBranchChildren appends Ptr0 followed by each separator's child pointer
+// in separator order to dst and reports in the same single header/directory
+// pass whether the branch page carries any overflow-marked separator slot. On
+// error, dst is rolled back to its entry length and hasMarked is true.
+func AppendBranchChildren(c *Config, page []byte, dst []UnitID) ([]UnitID, bool, error) {
+	if len(page) < headerSize {
+		return dst, false, nil
+	}
+	switch page[0] {
+	case PageBranchPlain:
+		return plainAppendChildren(c, page, dst)
+	case PageBranchSegBase:
+		return segbAppendChildren(c, page, PageBranchSegBase, head4Size, dst)
+	case PageBranchSegBuffer:
+		return segbAppendChildren(c, page, PageBranchSegBuffer, 0, dst)
+	default:
+		return dst, false, nil
+	}
 }
 
 // HasMarkedSeps reports whether a branch page's directory carries any
