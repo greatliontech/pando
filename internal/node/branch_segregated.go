@@ -986,45 +986,6 @@ func segbVerifyHead4ChildPivots(
 	return false, nil
 }
 
-// VerifySegregatedChildFence verifies in O(log2 n) probes that BranchSegregated
-// (0x04) page's header, SepHeads binary-search path, and 4-byte tie pivots
-// route every key in the page-local child interval [lo, hi) to childIdx. When
-// childIdx > 0, lo must be separator childIdx-1's inline key on page; when
-// childIdx < SepCount(page), hi must be separator childIdx's inline key on page.
-func VerifySegregatedChildFence(c *Config, page []byte, childIdx int, lo, hi []byte) (bool, error) {
-	if !owns(page, PageBranchSegBase) || page[1] != 0 || pageRegionBase(page) != 0 || ExtentCount(page) != 0 {
-		return false, errSegbShape
-	}
-	n, p, dirBase, hb, heapEnd, _, ce, ok := segbDirAt(c, page, head4Size)
-	if !ok {
-		return false, errSegbLayout
-	}
-	if int(le.Uint16(page[dirBase:]))&^ovfMark != 0 {
-		return false, errSegbShape
-	}
-	if childIdx < 0 || childIdx > n {
-		return false, errSegbIndex
-	}
-	if n == 0 {
-		return false, nil
-	}
-	prefix := page[ce-p : ce]
-	var loT, hiT []byte
-	if childIdx > 0 {
-		if len(lo) < p || !bytes.Equal(lo[:p], prefix) {
-			return false, errSegbShape
-		}
-		loT = lo[p:]
-	}
-	if childIdx < n {
-		if len(hi) < p || !bytes.Equal(hi[:p], prefix) {
-			return false, errSegbShape
-		}
-		hiT = hi[p:]
-	}
-	return segbVerifyHead4ChildPivots(c, page, n, p, dirBase, hb, heapEnd, childIdx, loT, hiT)
-}
-
 // StepSegregatedChildFence validates one BranchSegregated (0x04) level routed
 // to childIdx in [0, SepCount(page)] against incoming ancestor bounds [lo, hi)
 // in a single header/directory pass without intermediate scratch assembly.
