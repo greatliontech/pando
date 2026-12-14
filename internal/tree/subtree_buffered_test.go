@@ -228,12 +228,14 @@ func TestSubtreeBufferedLifecycleAndScrub(t *testing.T) {
 			t.Fatal("depth-3 root cleared SubtreeBuffered despite buffered level-1 children")
 		}
 		bufferedKids := 0
-		if err := tr.branch.Children(&cfg, rootBuf, func(kid node.UnitID) {
+		kids, err := tr.branch.AppendChildren(&cfg, rootBuf, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, kid := range kids {
 			if node.SubtreeBuffered(mp.arenaAt(kid)) {
 				bufferedKids++
 			}
-		}); err != nil {
-			t.Fatal(err)
 		}
 		if bufferedKids == 0 {
 			t.Fatal("test premise broken: no level-1 child carries SubtreeBuffered == true")

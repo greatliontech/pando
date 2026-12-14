@@ -111,6 +111,11 @@ type mergeCursor struct {
 	grpDecoded     bool // m.ents currently holds the decoded entries of m.grp
 	prevGrpChecked bool // m.ents[:m.li] verified strictly ascending inside [lowF, highF)
 	lastFromLeaf   bool // last emission was m.ents[m.li-1] from stepPrevInLeaf
+	dirty          bool // reset() ran since last releasePages
+	encDirty       bool // operated on an encrypted tree since last releasePages
+	lvDirty        int  // high-water len(m.lv) written since last releasePages
+	runsDirty      int  // high-water len(m.runs) written since last releasePages
+	entsDirty      int  // high-water len(m.ents) written since last releasePages
 	err            error
 	decodeFailed   bool
 	decodeSink     func(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef)
@@ -125,6 +130,10 @@ type mergeCursor struct {
 func (m *mergeCursor) reset(t *Tree) {
 	if m.decodeSink == nil {
 		m.decodeSink = m.onGroupEntry
+	}
+	m.dirty = true
+	if t.cfg.Encrypted {
+		m.encDirty = true
 	}
 	m.t, m.gen = t, t.gen&^genPoisonBit
 	m.truncate(0)
@@ -145,30 +154,41 @@ func (m *mergeCursor) reset(t *Tree) {
 }
 
 func (m *mergeCursor) releasePages(enc bool) {
-	enc = enc || (m.t != nil && m.t.cfg.Encrypted)
-	full := m.lv[:cap(m.lv)]
-	for i := range full {
-		full[i].page = nil
-		full[i].curLow = nil
-		full[i].nextLow = nil
-		full[i].effLow = nil
-		full[i].effHigh = nil
-		full[i].curLowSet = false
-		full[i].nextLowSet = false
-		full[i].effBounds = false
-		clear(full[i].merged[:cap(full[i].merged)])
-		full[i].merged = full[i].merged[:0]
-		if enc {
+	enc = enc || m.encDirty || (m.t != nil && m.t.cfg.Encrypted)
+	m.encDirty = false
+	if !m.dirty && !enc {
+		return
+	}
+	dirtyLv := m.lv[:min(m.lvDirty, cap(m.lv))]
+	for i := range dirtyLv {
+		dirtyLv[i].page = nil
+		dirtyLv[i].curLow = nil
+		dirtyLv[i].nextLow = nil
+		dirtyLv[i].effLow = nil
+		dirtyLv[i].effHigh = nil
+		dirtyLv[i].curLowSet = false
+		dirtyLv[i].nextLowSet = false
+		dirtyLv[i].effBounds = false
+		if cap(dirtyLv[i].merged) > 0 {
+			clear(dirtyLv[i].merged[:cap(dirtyLv[i].merged)])
+			dirtyLv[i].merged = dirtyLv[i].merged[:0]
+		}
+	}
+	if enc {
+		full := m.lv[:cap(m.lv)]
+		for i := range full {
 			clear(full[i].curLowBuf[:cap(full[i].curLowBuf)])
 			full[i].curLowBuf = full[i].curLowBuf[:0]
 			clear(full[i].nextLowBuf[:cap(full[i].nextLowBuf)])
 			full[i].nextLowBuf = full[i].nextLowBuf[:0]
 		}
 	}
-	clear(m.runs[:cap(m.runs)])
+	clear(m.runs[:min(m.runsDirty, cap(m.runs))])
 	m.truncate(0)
-	clear(m.ents[:cap(m.ents)])
+	clear(m.ents[:min(m.entsDirty, cap(m.ents))])
 	m.ents = m.ents[:0]
+	m.lvDirty, m.runsDirty, m.entsDirty = 0, 0, 0
+	m.dirty = false
 	if enc {
 		clear(m.earena[:cap(m.earena)])
 		m.earena = m.earena[:0]
@@ -279,6 +299,9 @@ func (m *mergeCursor) addRun(v runView) {
 	if v.n != 0 {
 		m.minKnown = false
 		m.runs = append(m.runs, msgStream{run: v, curAt: -1, prevAt: -1, prevOrdAt: -1})
+		if len(m.runs) > m.runsDirty {
+			m.runsDirty = len(m.runs)
+		}
 	}
 }
 
@@ -290,6 +313,9 @@ func (m *mergeCursor) pushLevel(id node.UnitID, b []byte, ep uint8) *mLevel {
 		m.lv = m.lv[:n+1]
 	} else {
 		m.lv = append(m.lv, mLevel{})
+	}
+	if len(m.lv) > m.lvDirty {
+		m.lvDirty = len(m.lv)
 	}
 	lv := &m.lv[len(m.lv)-1]
 	lv.id = id
@@ -370,7 +396,18 @@ func (m *mergeCursor) promote(depth int) bool {
 // extent tail. False on a read failure (cursor failed).
 func (m *mergeCursor) fullSepLowInto(id node.UnitID, b []byte, ep uint8, i int, dst *[]byte) ([]byte, bool) {
 	*dst = (*dst)[:0]
-	s, err := m.t.branch.SepAt(&m.t.cfg, b, i, dst)
+	var s node.Sep
+	var err error
+	switch br := m.t.branch.(type) {
+	case node.BranchBuffered:
+		s, err = br.SepAt(&m.t.cfg, b, i, dst)
+	case node.BranchSegregated:
+		s, err = br.SepAt(&m.t.cfg, b, i, dst)
+	case node.BranchPlain:
+		s, err = br.SepAt(&m.t.cfg, b, i, dst)
+	default:
+		s, err = m.t.branch.SepAt(&m.t.cfg, b, i, dst)
+	}
 	if err != nil {
 		m.fail(m.t.verdict(id, err))
 		return nil, false
@@ -636,6 +673,15 @@ func (m *mergeCursor) covers(s *msgStream, bound []byte) bool {
 	return true
 }
 
+//go:noinline
+func bufferSeekFallback(bb BufferedBranch, c *node.Config, page []byte, n int, key []byte, check func(node.Msg) error) (idx int, prev node.Msg, hasPrev bool, cur node.Msg, hasCur bool, err error) {
+	if bb == nil {
+		return 0, node.Msg{}, false, node.Msg{}, false, errNilBufferedBranch
+	}
+	idx, hasPrev, hasCur, err = bb.BufferSeek(c, page, n, key, check, &prev, &cur)
+	return idx, prev, hasPrev, cur, hasCur, err
+}
+
 // seekMsgs splits each run immediately before its first key >= bound.
 // Filtering happens as each side of the split is consumed.
 func (m *mergeCursor) seekMsgs(bound []byte) bool {
@@ -650,17 +696,27 @@ func (m *mergeCursor) seekMsgs(bound []byte) bool {
 		m.minKnown = false
 		if bound != nil && s.run.msgs == nil {
 			var idx int
+			var prev, cur node.Msg
+			var hasPrev, hasCur bool
 			var err error
 			if s.run.side {
-				idx, err = node.SidecarLowerBound(&m.t.cfg, s.run.page, s.run.n, bound, validateMsg)
+				idx, hasPrev, hasCur, err = node.SidecarSeek(&m.t.cfg, s.run.page, s.run.n, bound, validateMsg, &prev, &cur)
+			} else if bb, ok := m.t.bb.(node.BranchBuffered); ok {
+				idx, hasPrev, hasCur, err = bb.BufferSeek(&m.t.cfg, s.run.page, s.run.n, bound, validateMsg, &prev, &cur)
 			} else {
-				idx, err = m.t.bb.BufferLowerBound(&m.t.cfg, s.run.page, s.run.n, bound, validateMsg)
+				idx, prev, hasPrev, cur, hasCur, err = bufferSeekFallback(m.t.bb, &m.t.cfg, s.run.page, s.run.n, bound, validateMsg)
 			}
 			if err != nil {
 				m.fail(m.t.verdict(s.run.id, err))
 				return false
 			}
 			s.mi = idx
+			if hasPrev {
+				s.prev, s.prevAt = prev, idx
+			}
+			if hasCur {
+				s.cur, s.curAt = cur, idx
+			}
 			continue
 		}
 		lo, hi := 0, s.run.Len()
@@ -795,6 +851,9 @@ func (m *mergeCursor) onGroupEntry(k, v []byte, ke *node.KeyExtentRef, ve *node.
 	} else {
 		m.ents = append(m.ents, wEnt{})
 	}
+	if n+1 > m.entsDirty {
+		m.entsDirty = n + 1
+	}
 	ep := &m.ents[n]
 	ep.ko, ep.kl = ko, kl
 	if ve == nil {
@@ -854,42 +913,34 @@ func (m *mergeCursor) verifyLevelRuns(firstRun int, inLow, inHigh []byte) bool {
 		if n == 0 {
 			continue
 		}
-		var firstMsg node.Msg
-		var ok bool
-		if s.mi == 0 {
-			firstMsg, ok = m.curMsg(s)
-		} else {
-			firstMsg, ok = m.msgAt(s, 0)
-		}
-		if !ok {
+		var firstMsg, lastMsg node.Msg
+		if err := s.run.Endpoints(&firstMsg, &lastMsg); err != nil {
+			m.fail(err)
 			return false
 		}
 		if inLow != nil && bytes.Compare(firstMsg.Key, inLow) < 0 {
 			m.fail(errCorruptMsgOrder)
 			return false
 		}
-		lastMsg := firstMsg
-		if n == 1 {
-			if s.mi == 1 {
-				s.prev, s.prevAt = firstMsg, 1
-			}
-		} else {
-			if s.mi == n {
-				lastMsg, ok = m.prevMsg(s)
-			} else {
-				lastMsg, ok = m.msgAt(s, n-1)
-			}
-			if !ok {
-				return false
-			}
-			if bytes.Compare(firstMsg.Key, lastMsg.Key) > 0 {
-				m.fail(errCorruptSeekOrder)
-				return false
-			}
+		if n > 1 && bytes.Compare(firstMsg.Key, lastMsg.Key) > 0 {
+			m.fail(errCorruptSeekOrder)
+			return false
 		}
 		if inHigh != nil && bytes.Compare(lastMsg.Key, inHigh) >= 0 {
 			m.fail(errCorruptMsgOrder)
 			return false
+		}
+		if s.mi == 0 {
+			s.cur, s.curAt = firstMsg, 0
+		} else if s.mi == 1 {
+			s.prev, s.prevAt = firstMsg, 1
+		}
+		if n > 1 {
+			if s.mi == n {
+				s.prev, s.prevAt = lastMsg, n
+			} else if s.mi == n-1 {
+				s.cur, s.curAt = lastMsg, n-1
+			}
 		}
 	}
 	return true

@@ -390,8 +390,12 @@ func FuzzSeparatorTruncation(f *testing.F) {
 				}); err != nil {
 					t.Fatal(err)
 				}
-				if err := lc.branch.Children(&cfg, b, walk); err != nil {
+				kids, err := lc.branch.AppendChildren(&cfg, b, nil)
+				if err != nil {
 					t.Fatal(err)
+				}
+				for _, kid := range kids {
+					walk(kid)
 				}
 			}
 			walk(root)

@@ -879,8 +879,8 @@ func TestDropLenientRetiresEachFrameOnceUnderACycle(t *testing.T) {
 		t.Fatal("harness: the root is a leaf")
 	}
 	// The root's second child pointer rotted to the root itself.
-	var kids []node.UnitID
-	if err := tr.branch.Children(&tr.cfg, rootBuf, func(kid node.UnitID) { kids = append(kids, kid) }); err != nil {
+	kids, err := tr.branch.AppendChildren(&tr.cfg, rootBuf, nil)
+	if err != nil {
 		t.Fatal(err)
 	}
 	if len(kids) < 3 {
@@ -1012,8 +1012,8 @@ func TestDropLenientReportsARejectedFrameOnce(t *testing.T) {
 	}
 	mb.commitAll()
 	rootBuf := mb.arenaAt(tr.root)
-	var kids []node.UnitID
-	if err := tr.branch.Children(&tr.cfg, rootBuf, func(kid node.UnitID) { kids = append(kids, kid) }); err != nil {
+	kids, err := tr.branch.AppendChildren(&tr.cfg, rootBuf, nil)
+	if err != nil {
 		t.Fatal(err)
 	}
 	if len(kids) < 3 {
@@ -1056,8 +1056,8 @@ func TestDropLenientHighUint64CorruptPointers(t *testing.T) {
 	}
 	mb.commitAll()
 	rootBuf := mb.arenaAt(tr.root)
-	var kids []node.UnitID
-	if err := tr.branch.Children(&tr.cfg, rootBuf, func(kid node.UnitID) { kids = append(kids, kid) }); err != nil {
+	kids, err := tr.branch.AppendChildren(&tr.cfg, rootBuf, nil)
+	if err != nil {
 		t.Fatal(err)
 	}
 	if len(kids) < 4 {

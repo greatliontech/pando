@@ -320,7 +320,16 @@ func (m *memPager) Readable(first node.UnitID, n int) bool {
 	return m.Run(first, n) != nil
 }
 
+func (m *memPager) benchUnit1OK(id node.UnitID) bool {
+	return m.bench && id > 0 && id < m.next &&
+		uint64(id) < uint64(len(m.frameLens)) && m.frameLens[id] == 1 &&
+		(uint64(id) >= uint64(len(m.allocEnds)) || m.allocEnds[id] == 0 || m.allocEnds[id] > id)
+}
+
 func (m *memPager) Run(first node.UnitID, n int) []byte {
+	if n == 1 && m.benchUnit1OK(first) {
+		return m.slice(first, 1)
+	}
 	if n <= 0 || first == 0 || first >= m.next || uint64(n) > uint64(m.next-first) {
 		return nil
 	}
@@ -338,6 +347,11 @@ func (m *memPager) Run(first node.UnitID, n int) []byte {
 }
 
 func (m *memPager) Frame(first node.UnitID, n int) ([]byte, error) {
+	if n == 1 && len(m.verifyErr) == 0 && m.benchUnit1OK(first) {
+		if b := m.slice(first, 1); b != nil {
+			return b, nil
+		}
+	}
 	if err := m.Verify(first, n); err != nil {
 		return nil, err
 	}
@@ -404,6 +418,12 @@ func (m *memPager) ExtentBodyJudged(dst []byte, head node.UnitID, hb []byte, len
 }
 
 func (m *memPager) Verify(first node.UnitID, n int) error {
+	if n == 1 && m.benchUnit1OK(first) {
+		if len(m.verifyErr) == 0 {
+			return nil
+		}
+		return m.verifyErr[first]
+	}
 	if fl, ok := m.frameLenOf(first); ok && fl != n {
 		return fmt.Errorf("verify of %d units at %d mismatches frame length %d", n, first, fl)
 	}
@@ -413,10 +433,16 @@ func (m *memPager) Verify(first node.UnitID, n int) error {
 	if m.exemptOverlaps(first, n) {
 		return fmt.Errorf("verify of %d units at %d overlaps overflow follower", n, first)
 	}
+	if len(m.verifyErr) == 0 {
+		return nil
+	}
 	return m.verifyErr[first]
 }
 
 func (m *memPager) Writable(id node.UnitID, n int) []byte {
+	if n == 1 && id >= m.committed && m.benchUnit1OK(id) {
+		return m.slice(id, 1)
+	}
 	if n <= 0 || id < m.committed || id >= m.next || uint64(n) > uint64(m.next-id) {
 		return nil
 	}

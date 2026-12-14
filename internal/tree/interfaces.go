@@ -127,10 +127,10 @@ type Branch interface {
 	// SepExtentRefs enumerates separator key-extent references
 	// read-only over RemapSepExtents' walk.
 	SepExtentRefs(c *node.Config, page []byte, keyExt func(node.KeyExtentRef)) error
-	// Children walks the child pointers header-only — Ptr0 first,
-	// then each separator's pointer in order — with no key
-	// reconstruction and no allocation; the structural walks' descent.
-	Children(c *node.Config, page []byte, f func(node.UnitID)) error
+	// AppendChildren appends Ptr0 followed by each separator's pointer in
+	// separator order to dst without key reconstruction or per-child
+	// closure dispatch. On error, dst's original prefix is returned intact.
+	AppendChildren(c *node.Config, page []byte, dst []node.UnitID) ([]node.UnitID, error)
 	// Validate is the leaf's, for the branch layout.
 	Validate(c *node.Config, page []byte) error
 }
@@ -158,10 +158,16 @@ type BufferedBranch interface {
 	// BufferAt returns message i in key order, arrival-stable within a
 	// key — read-only.
 	BufferAt(c *node.Config, page []byte, i int) (node.Msg, error)
-	// BufferLowerBound finds the first in-page buffered message at or
-	// above key (n if none), verifying the cursor's saved count and
-	// checking each probe with check when non-nil.
-	BufferLowerBound(c *node.Config, page []byte, n int, key []byte, check func(node.Msg) error) (int, error)
+	// BufferSeek finds the first in-page buffered message at or above key
+	// (n if none), verifying the cursor's saved count, checking each probe
+	// with check when non-nil, and writing the already-decoded boundary
+	// messages immediately preceding (idx-1 when hasPrev) and at (idx when
+	// hasCur) the lower-bound split into non-nil prevOut/curOut on success.
+	BufferSeek(c *node.Config, page []byte, n int, key []byte, check func(node.Msg) error, prevOut, curOut *node.Msg) (idx int, hasPrev, hasCur bool, err error)
+	// BufferEndpoints decodes the first and last messages of page's in-page run
+	// into non-nil firstOut/lastOut (when n > 0) and returns its current message
+	// count in a single window validation pass.
+	BufferEndpoints(c *node.Config, page []byte, firstOut, lastOut *node.Msg) (n int, err error)
 	// MergedRun returns the in-page run merged with the resolved
 	// sidecar chain's runs (chain newest-first) in key order, older
 	// runs' entries first on equal keys, as views into the pages —
@@ -200,6 +206,11 @@ type BufferedBranch interface {
 	// in the same run walk, checks each buffered message with check when
 	// non-nil.
 	ValidateMessages(c *node.Config, page []byte, check func(node.Msg) error) error
+	// VerifyQuiescent checks in a single flat pass that a buffered branch
+	// page on a quiescent read or cursor descent (and, when child is true,
+	// beneath a quiescent parent) has valid trailer geometry and carries
+	// neither a linked sidecar nor any in-page message.
+	VerifyQuiescent(c *node.Config, page []byte, child bool) error
 }
 
 // PageReader is the tree's read seam: unit-run bytes by id. A nil

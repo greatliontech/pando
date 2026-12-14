@@ -11,6 +11,10 @@ import (
 	"github.com/greatliontech/pando/internal/node"
 )
 
+// errHiddenBuffer matches BranchBuffered.VerifyQuiescent's StructError verdict
+// when a quiescent-marked 0x05 branch carries in-page messages or a sidecar link.
+const errHiddenBuffer node.StructError = "type 0x5 page: quiescent branch carries buffered state"
+
 // countingJudgePager wraps memPager and counts ReadJudged invocations so tests
 // can verify exact O(SpillDepth) vs O(1) sidecar adoption copy counts.
 type countingJudgePager struct {

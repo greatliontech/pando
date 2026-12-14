@@ -99,8 +99,7 @@ func (t *Tree) getBuffered(key []byte) (val []byte, ok bool, err error) {
 		}
 		if found {
 			if has {
-				t.walkIDs = t.walkIDs[:0]
-				if _, err := t.checkChainHop(id, sid, 0); err != nil {
+				if _, err := t.checkChainHop(id, sid, 0, nil); err != nil {
 					return nil, false, err
 				}
 				if t.w != nil {
@@ -750,14 +749,14 @@ func errSidecarUnitZero() error {
 	return fmt.Errorf("%w: sidecar chain linked at unit 0", ErrCorrupt)
 }
 
-func (t *Tree) checkChainHop(owner, id node.UnitID, walked int) (malformed bool, err error) {
+func (t *Tree) checkChainHop(owner, id node.UnitID, walked int, seen []node.UnitID) (malformed bool, err error) {
 	if owner != 0 && t.framesOverlap(owner, id) {
 		if id == owner {
 			return true, fmt.Errorf("%w: page %d reached twice: sidecar overlaps branch %d", ErrCorrupt, id, owner)
 		}
 		return true, fmt.Errorf("%w: sidecar %d overlaps branch %d", ErrCorrupt, id, owner)
 	}
-	for _, prev := range t.walkIDs {
+	for _, prev := range seen {
 		if t.framesOverlap(prev, id) {
 			if id == prev {
 				return true, fmt.Errorf("%w: sidecar page %d reached twice: overlaps sidecar %d", ErrCorrupt, id, prev)
@@ -800,7 +799,15 @@ func (t *Tree) walkChain(head node.UnitID, h chainHooks) error {
 		return err
 	}
 	t.scDirty = true
-	t.walkIDs = t.walkIDs[:0]
+	walkBase := len(t.walkIDs)
+	sbufSlot := t.sbufTop
+	if h.judge {
+		t.sbufTop = sbufSlot + 1
+	}
+	defer func() {
+		t.walkIDs = t.walkIDs[:walkBase]
+		t.sbufTop = sbufSlot
+	}()
 	curEpoch := h.parentEpoch
 	for sid, walked := head, 0; sid != 0; walked++ {
 		if h.ctx != nil {
@@ -808,7 +815,7 @@ func (t *Tree) walkChain(head node.UnitID, h chainHooks) error {
 				return err
 			}
 		}
-		if mal, err := t.checkChainHop(h.owner, sid, walked); err != nil {
+		if mal, err := t.checkChainHop(h.owner, sid, walked, t.walkIDs[walkBase:]); err != nil {
 			if mal {
 				return reportMalformed(sid, err)
 			}
@@ -834,7 +841,11 @@ func (t *Tree) walkChain(head node.UnitID, h chainHooks) error {
 		var err error
 		fresh := false
 		if h.judge {
-			sb, err = t.judgedSidecar(sid)
+			if sbufSlot == 0 {
+				sb, err = t.judgedSidecar(sid)
+			} else {
+				sb, err = t.judgedSidecarAt(sid, sbufSlot-1)
+			}
 		} else if h.trackVerified && !t.cfg.Encrypted {
 			sb, fresh, err = t.sidecarPageTrack(sid)
 		} else {
@@ -847,13 +858,14 @@ func (t *Tree) walkChain(head node.UnitID, h chainHooks) error {
 			return err
 		}
 		t.walkIDs = append(t.walkIDs, sid)
+		prevJV := t.justVerified
 		t.justVerified = fresh
-		keepGoing := h.page(sid, sb)
-		t.justVerified = false
+		keepGoing := h.page == nil || h.page(sid, sb)
+		t.justVerified = prevJV
 		if !keepGoing {
 			if h.checkNextOnStop {
 				if next := node.SidecarNext(sb); next != 0 {
-					if _, err := t.checkChainHop(h.owner, next, walked+1); err != nil {
+					if _, err := t.checkChainHop(h.owner, next, walked+1, t.walkIDs[walkBase:]); err != nil {
 						return err
 					}
 					if h.checkEpoch && t.w != nil {
@@ -1195,6 +1207,71 @@ func (v *runView) At(i int) (node.Msg, error) {
 		return node.Msg{}, err
 	}
 	return m, nil
+}
+
+const (
+	errRunCountChanged   node.StructError = "buffered message run count changed after view"
+	errNilBufferedBranch node.StructError = "type 0x5 page: nil buffered branch"
+)
+
+//go:noinline
+func bufferEndpointsFallback(bb BufferedBranch, c *node.Config, page []byte) (first, last node.Msg, n int, err error) {
+	if bb == nil {
+		return node.Msg{}, node.Msg{}, 0, errNilBufferedBranch
+	}
+	n, err = bb.BufferEndpoints(c, page, &first, &last)
+	return first, last, n, err
+}
+
+// Endpoints decodes and validates the first and last messages of a non-empty
+// run into non-nil firstOut/lastOut in a single page-window pass, rejecting
+// any run whose on-page count diverged from v.n after the view was created.
+func (v *runView) Endpoints(firstOut, lastOut *node.Msg) error {
+	var first, last node.Msg
+	var n int
+	var err error
+	if v.msgs != nil {
+		n = len(v.msgs)
+		if n != v.n {
+			return v.t.verdict(v.id, errRunCountChanged)
+		}
+		if n == 0 {
+			return nil
+		}
+		first, last = v.msgs[0], v.msgs[n-1]
+	} else {
+		if v.side {
+			n, err = node.SidecarEndpoints(&v.t.cfg, v.page, &first, &last)
+		} else if bb, ok := v.t.bb.(node.BranchBuffered); ok {
+			n, err = bb.BufferEndpoints(&v.t.cfg, v.page, &first, &last)
+		} else {
+			first, last, n, err = bufferEndpointsFallback(v.t.bb, &v.t.cfg, v.page)
+		}
+		if err != nil {
+			return v.t.verdict(v.id, err)
+		}
+		if n != v.n {
+			return v.t.verdict(v.id, errRunCountChanged)
+		}
+		if n == 0 {
+			return nil
+		}
+	}
+	if err := validateMsg(first); err != nil {
+		return err
+	}
+	if n > 1 {
+		if err := validateMsg(last); err != nil {
+			return err
+		}
+	}
+	if firstOut != nil {
+		*firstOut = first
+	}
+	if lastOut != nil {
+		*lastOut = last
+	}
+	return nil
 }
 
 // inPageRun borrows the branch's own run, excluding any linked sidecars.

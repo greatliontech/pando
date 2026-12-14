@@ -12,7 +12,7 @@ import (
 // sweep's reachability, the scrub's itinerary), and the relocation
 // walk's descent. Every element class rides the node tier's
 // header-only typed scans — ExtentRefs/SepExtentRefs for extent
-// references, Children for branch descent — so no walk pays key
+// references, AppendChildren for branch descent — so no walk pays key
 // reconstruction for structure, and no walk re-implements a traversal
 // that could silently diverge on one element class (a sidecar, a
 // straddling run) and leak or miss pages. The scans mirror the decode
@@ -135,7 +135,15 @@ func (t *Tree) visitEpoch(id node.UnitID, depth int, parentEpoch uint8, f *visit
 	if f.valExt == nil {
 		f.valExt = noopValExt
 	}
-	_, err := t.visitRec(id, depth, f, false, parentEpoch)
+	kidsTop := len(t.visitKids)
+	jbufBase, sbufBase := t.jbufTop, t.sbufTop
+	prevHasRE, prevMaxRE := t.hasRetireEpoch, t.retireMaxEpoch
+	defer func() {
+		t.visitKids = t.visitKids[:kidsTop]
+		t.jbufTop, t.sbufTop = jbufBase, sbufBase
+		t.hasRetireEpoch, t.retireMaxEpoch = prevHasRE, prevMaxRE
+	}()
+	_, err := t.visitRec(id, depth, jbufBase, f, false, parentEpoch)
 	return err
 }
 
@@ -163,6 +171,45 @@ func (t *Tree) reportMalformed(id node.UnitID, depth int, f *visitFuncs, reporte
 	return v
 }
 
+func (t *Tree) onVisitJudgedSidecar(sid node.UnitID, sb []byte) bool {
+	f := t.visitSideFuncs
+	if f.verdict != nil {
+		if verr := f.verdict(sid, sb); verr != nil {
+			if f.failFast {
+				t.visitSideErr = verr
+			}
+			return false
+		}
+	}
+	if f.sidecar != nil {
+		f.sidecar(sid)
+	}
+	return true
+}
+
+func (t *Tree) onVisitReadSidecar(sid node.UnitID, sb []byte) bool {
+	f := t.visitSideFuncs
+	if f.verdict != nil {
+		if verr := f.verdict(sid, sb); verr != nil {
+			if f.failFast {
+				t.visitSideErr = verr
+			}
+			return false
+		}
+	}
+	if f.validate {
+		if err := t.validateSidecar(sb); err != nil {
+			v := t.verdict(sid, err)
+			if !f.failFast && f.unreadable != nil && f.unreadable(sid, v) {
+				return false
+			}
+			t.visitSideErr = v
+			return false
+		}
+	}
+	return true
+}
+
 func (t *Tree) visitSidecarChain(owner, sid node.UnitID, judgedVerdict, trackVerified bool, parentEpoch uint8, f *visitFuncs) error {
 	hooks := chainHooks{
 		owner:         owner,
@@ -174,56 +221,34 @@ func (t *Tree) visitSidecarChain(owner, sid node.UnitID, judgedVerdict, trackVer
 		unreadable:    f.unreadable,
 		malformed:     f.malformed,
 	}
-	var sideErr error
+	if !f.judge && f.verdict == nil && !f.validate {
+		hooks.visit = f.sidecar
+		return t.walkChain(sid, hooks)
+	}
+	if t.sinkOwner != t {
+		t.initSinks()
+	}
+	prevF, prevErr := t.visitSideFuncs, t.visitSideErr
+	t.visitSideFuncs, t.visitSideErr = f, nil
+	defer func() {
+		t.visitSideFuncs, t.visitSideErr = prevF, prevErr
+	}()
 	if f.judge {
 		// A retiring walk sees a chain page only once its
 		// frame is judged and accepted: a rejected page is
 		// never retired, and the chain ends there.
-		hooks.page = func(sid node.UnitID, sb []byte) bool {
-			if f.verdict != nil {
-				if verr := f.verdict(sid, sb); verr != nil {
-					if f.failFast {
-						sideErr = verr
-					}
-					return false
-				}
-			}
-			if f.sidecar != nil {
-				f.sidecar(sid)
-			}
-			return true
-		}
+		hooks.page = t.visitJudgeSideSink
 	} else {
 		hooks.visit = f.sidecar
-		hooks.page = func(sid node.UnitID, sb []byte) bool {
-			if f.verdict != nil {
-				if verr := f.verdict(sid, sb); verr != nil {
-					if f.failFast {
-						sideErr = verr
-					}
-					return false
-				}
-			}
-			if f.validate {
-				if err := t.validateSidecar(sb); err != nil {
-					v := t.verdict(sid, err)
-					if !f.failFast && f.unreadable != nil && f.unreadable(sid, v) {
-						return false
-					}
-					sideErr = v
-					return false
-				}
-			}
-			return true
-		}
+		hooks.page = t.visitReadSideSink
 	}
 	if err := t.walkChain(sid, hooks); err != nil {
 		return err
 	}
-	return sideErr
+	return t.visitSideErr
 }
 
-func (t *Tree) visitRec(id node.UnitID, depth int, f *visitFuncs, parentQuiescent bool, parentEpoch uint8) (int, error) {
+func (t *Tree) visitRec(id node.UnitID, depth, jSlot int, f *visitFuncs, parentQuiescent bool, parentEpoch uint8) (int, error) {
 	if f.ctx != nil {
 		if err := f.ctx.Err(); err != nil {
 			return 0, err
@@ -261,7 +286,8 @@ func (t *Tree) visitRec(id node.UnitID, depth int, f *visitFuncs, parentQuiescen
 	trackVerified := !f.judge && !t.cfg.Encrypted && f.verdict != nil
 	fresh := false
 	if f.judge || judgedVerdict {
-		b, isLeaf, err = t.judgedPage(id, depth)
+		t.jbufTop = jSlot + 1
+		b, isLeaf, err = t.judgedPage(id, jSlot)
 	} else if trackVerified {
 		b, fresh, isLeaf, err = t.nodePageTrack(id)
 	} else {
@@ -277,9 +303,10 @@ func (t *Tree) visitRec(id node.UnitID, depth int, f *visitFuncs, parentQuiescen
 		f.node(id)
 	}
 	if f.verdict != nil {
+		prevJV := t.justVerified
 		t.justVerified = fresh
 		verr := f.verdict(id, b)
-		t.justVerified = false
+		t.justVerified = prevJV
 		if verr != nil {
 			if depth == 0 {
 				return 0, fmt.Errorf("%w: page %d: %w", ErrRootRejected, id, verr)
@@ -407,29 +434,32 @@ func (t *Tree) visitRec(id node.UnitID, depth int, f *visitFuncs, parentQuiescen
 			return 0, err
 		}
 	}
-	for len(t.visitKids) <= depth {
-		t.visitKids = append(t.visitKids, nil)
-	}
-	t.visitKids[depth] = t.visitKids[depth][:0]
-	t.visitKidDepth = depth
-	if err := t.branch.Children(&t.cfg, b, t.visitKidSink); err != nil {
+	kidsBase := len(t.visitKids)
+	t.visitKids, err = t.branch.AppendChildren(&t.cfg, b, t.visitKids)
+	if err != nil {
+		// A child table that refuses names no child trustworthy.
+		t.visitKids = t.visitKids[:kidsBase]
 		if err := t.reportMalformed(id, depth, f, &reported, err); err != nil {
 			return 0, err
 		}
-		// A child table that refuses names no child trustworthy.
-		t.visitKids[depth] = t.visitKids[depth][:0]
 	}
-	kids := t.visitKids[depth]
+	kidsEnd := len(t.visitKids)
 	childParentQuiescent := t.bb != nil && !node.SubtreeBuffered(b)
 	height := 0
-	for _, kid := range kids {
-		ch, err := t.visitRec(kid, depth+1, f, childParentQuiescent, thisEpoch)
+	for i := kidsBase; i < kidsEnd; i++ {
+		kid := t.visitKids[i]
+		ch, err := t.visitRec(kid, depth+1, jSlot+1, f, childParentQuiescent, thisEpoch)
 		if err != nil {
+			t.visitKids = t.visitKids[:kidsBase]
 			return 0, err
 		}
 		if ch+1 > height {
 			height = ch + 1
 		}
+	}
+	t.visitKids = t.visitKids[:kidsBase]
+	if f.judge || judgedVerdict {
+		t.jbufTop = jSlot + 1
 	}
 	if f.leave != nil {
 		f.leave(id)
@@ -438,11 +468,6 @@ func (t *Tree) visitRec(id node.UnitID, depth int, f *visitFuncs, parentQuiescen
 		f.doneSubtree(id)
 	}
 	return height, nil
-}
-
-func (t *Tree) onVisitKid(kid node.UnitID) {
-	d := t.visitKidDepth
-	t.visitKids[d] = append(t.visitKids[d], kid)
 }
 
 // judgedSidecar is judgedPage for a chain page under a judging walk:

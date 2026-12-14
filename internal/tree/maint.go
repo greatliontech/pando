@@ -25,21 +25,31 @@ import (
 // elsewhere — extent runs (key and value) through run as (head,
 // units). Sidecar frames report through page. The visit order is
 // deterministic (top-down, left-to-right).
+func (t *Tree) onReachFrame(id node.UnitID) {
+	t.reachPage(id, t.runUnits)
+}
+
+func (t *Tree) onReachKeyExt(ke node.KeyExtentRef) {
+	t.reachRun(ke.Page, t.keyExtRunUnits(ke))
+}
+
+func (t *Tree) onReachValExt(ve node.ExtentRef) {
+	t.reachRun(ve.Page, node.ExtentRunUnits(ve.Len))
+}
+
 func (t *Tree) Reach(page func(head node.UnitID, units int), run func(head node.UnitID, units int)) error {
 	if t.root == 0 {
 		return nil
 	}
-	frame := func(id node.UnitID) { page(id, t.runUnits) }
-	return t.visit(t.root, 0, &visitFuncs{
-		node:    frame,
-		sidecar: frame,
-		keyExt: func(ke node.KeyExtentRef) {
-			run(ke.Page, t.keyExtRunUnits(ke))
-		},
-		valExt: func(ve node.ExtentRef) {
-			run(ve.Page, node.ExtentRunUnits(ve.Len))
-		},
-	})
+	if t.sinkOwner != t {
+		t.initSinks()
+	}
+	prevPage, prevRun := t.reachPage, t.reachRun
+	t.reachPage, t.reachRun = page, run
+	defer func() {
+		t.reachPage, t.reachRun = prevPage, prevRun
+	}()
+	return t.visit(t.root, 0, &t.reachFuncs)
 }
 
 // keyExtRunUnits is the unit count of a key extent's run: its tail
@@ -331,7 +341,6 @@ type reloWalk struct {
 	seen         map[node.UnitID]struct{}
 	remap        map[node.UnitID]node.UnitID
 	kids         [][]node.UnitID
-	kidDepth     int
 	curOrigEpoch uint8
 	refErr       error
 	refVerbatim  bool
@@ -721,13 +730,9 @@ func (rw *reloWalk) node(id node.UnitID, depth int, parentEpoch uint8) (node.Uni
 	for len(rw.kids) <= depth {
 		rw.kids = append(rw.kids, nil)
 	}
-	rw.kids[depth] = rw.kids[depth][:0]
-	rw.kidDepth = depth
-	kidSink := t.reloKidSink
-	if kidSink == nil {
-		kidSink = rw.onChild
-	}
-	if derr := t.branch.Children(&t.cfg, wbuf, kidSink); derr != nil {
+	var derr error
+	rw.kids[depth], derr = t.branch.AppendChildren(&t.cfg, wbuf, rw.kids[depth][:0])
+	if derr != nil {
 		return nid, nid != id, t.verdict(nid, derr)
 	}
 	kids := rw.kids[depth]
@@ -805,11 +810,6 @@ func (rw *reloWalk) shadowNode(nid node.UnitID, wbuf []byte, writable bool, pare
 		rw.mutated = true
 	}
 	return wid, wb, true, nil
-}
-
-func (rw *reloWalk) onChild(kid node.UnitID) {
-	d := rw.kidDepth
-	rw.kids[d] = append(rw.kids[d], kid)
 }
 
 func (rw *reloWalk) collect(page node.UnitID, content uint64) {

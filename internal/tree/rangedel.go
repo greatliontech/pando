@@ -233,15 +233,6 @@ func (t *Tree) onSurvivorValExt(ve node.ExtentRef) {
 	}
 }
 
-func (t *Tree) onSurvivorChild(kid node.UnitID) {
-	if t.survivorErr != nil {
-		return
-	}
-	if err := t.checkSurvivorNode(kid); err != nil {
-		t.survivorErr = err
-	}
-}
-
 func (t *Tree) checkPromotedRootSurvivors(rootBuf []byte, isLeaf bool) error {
 	if err := t.checkSurvivorNode(t.root); err != nil {
 		return err
@@ -261,19 +252,21 @@ func (t *Tree) checkPromotedRootSurvivors(rootBuf []byte, isLeaf bool) error {
 			return t.verdict(t.root, err)
 		}
 	} else {
-		kidSink := t.survKidSink
-		if kidSink == nil {
-			kidSink = t.onSurvivorChild
-		}
-		if err := t.branch.Children(&t.cfg, rootBuf, kidSink); err != nil {
+		var err error
+		t.refKids, err = t.branch.AppendChildren(&t.cfg, rootBuf, t.refKids[:0])
+		if err != nil {
 			t.survivorErr = nil
 			return t.verdict(t.root, err)
 		}
-		if t.survivorErr == nil {
-			if err := t.branch.SepExtentRefs(&t.cfg, rootBuf, keySink); err != nil {
+		for _, kid := range t.refKids {
+			if err := t.checkSurvivorNode(kid); err != nil {
 				t.survivorErr = nil
-				return t.verdict(t.root, err)
+				return err
 			}
+		}
+		if err := t.branch.SepExtentRefs(&t.cfg, rootBuf, keySink); err != nil {
+			t.survivorErr = nil
+			return t.verdict(t.root, err)
 		}
 	}
 	err := t.survivorErr
@@ -474,13 +467,9 @@ func (t *Tree) rangeDelete(rd *rangeWalk, id node.UnitID, lo, hi []byte, depth i
 	if depth == 0 {
 		lo, hi = t.stagePair(lo, hi)
 	}
-	origEpoch := t.w.MaxAllocEpoch(id, t.runUnits)
-	nid, b, isLeaf, err := t.writableChild(id, parentEpoch)
+	nid, b, isLeaf, origEpoch, err := t.writableChildEpoch(id, parentEpoch)
 	if err != nil {
 		return 0, false, err
-	}
-	if nid == id {
-		origEpoch = 2
 	}
 	if isLeaf {
 		return t.rangeDeleteLeaf(nid, b, lo, hi)

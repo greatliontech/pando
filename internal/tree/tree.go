@@ -195,14 +195,18 @@ type Tree struct {
 	enqPathStack []*[maxDepth + 2]level
 	enqPathTop   int
 
-	visitKids     [][]node.UnitID
-	visitKidDepth int
-	visitKidSink  func(node.UnitID)
-	boundSepSink  func(node.Sep)
-	sinkOwner     *Tree
+	visitKids          []node.UnitID
+	visitSideFuncs     *visitFuncs
+	visitSideErr       error
+	visitJudgeSideSink func(node.UnitID, []byte) bool
+	visitReadSideSink  func(node.UnitID, []byte) bool
+	sinkOwner          *Tree
 
-	dropSet   unitSet
-	dropFuncs visitFuncs
+	dropSet    unitSet
+	dropFuncs  visitFuncs
+	reachFuncs visitFuncs
+	reachPage  func(head node.UnitID, units int)
+	reachRun   func(head node.UnitID, units int)
 
 	tmpCfg   node.Config
 	splitCfg node.Config
@@ -217,11 +221,10 @@ type Tree struct {
 	survivorErr       error
 	survKeySink       func(node.KeyExtentRef)
 	survValSink       func(node.ExtentRef)
-	survKidSink       func(node.UnitID)
+	refKids           []node.UnitID
 	frameRefEpoch     uint8
 	frameRefShadowNID node.UnitID
 	frameRefErr       error
-	frameRefKidSink   func(node.UnitID)
 	frameRefKeySink   func(node.KeyExtentRef)
 	frameRefValSink   func(node.ExtentRef)
 	hasRetireEpoch    bool
@@ -249,7 +252,6 @@ type Tree struct {
 	relo        reloWalk
 	reloKeySink func(node.KeyExtentRef)
 	reloValSink func(node.ExtentRef)
-	reloKidSink func(node.UnitID)
 	reloLookup  func(node.UnitID) (node.UnitID, bool)
 
 	dirty        bool // root changed by this transaction
@@ -355,19 +357,16 @@ func (t *Tree) initSinks() {
 	t.sc.KeyTail = t.keyTail
 	t.chainSink = t.onChainPage
 	t.getChainSink = t.onGetChainPage
-	t.visitKidSink = t.onVisitKid
-	t.boundSepSink = t.onBoundSep
+	t.visitJudgeSideSink = t.onVisitJudgedSidecar
+	t.visitReadSideSink = t.onVisitReadSidecar
 	t.rangeLeafSink = t.onRangeLeafEntry
 	t.rangeBranchSink = t.onRangeBranchSep
 	t.survKeySink = t.onSurvivorKeyExt
 	t.survValSink = t.onSurvivorValExt
-	t.survKidSink = t.onSurvivorChild
-	t.frameRefKidSink = t.onFrameRefChild
 	t.frameRefKeySink = t.onFrameRefKeyExt
 	t.frameRefValSink = t.onFrameRefValExt
 	t.reloKeySink = t.relo.onKeyExt
 	t.reloValSink = t.relo.onValExt
-	t.reloKidSink = t.relo.onChild
 	t.reloLookup = t.relo.lookupRemap
 	t.dropFuncs = visitFuncs{
 		judge:   true,
@@ -375,6 +374,12 @@ func (t *Tree) initSinks() {
 		valExt:  t.retireExtent,
 		sidecar: t.retireNode,
 		leave:   t.retireNode,
+	}
+	t.reachFuncs = visitFuncs{
+		node:    t.onReachFrame,
+		sidecar: t.onReachFrame,
+		keyExt:  t.onReachKeyExt,
+		valExt:  t.onReachValExt,
 	}
 }
 
@@ -399,14 +404,15 @@ func (t *Tree) ReleasePages() {
 		t.releaseWritePages()
 		t.writeDirty = false
 	}
-	for i := range t.visitKids {
-		t.visitKids[i] = t.visitKids[i][:0]
-	}
+	t.visitKids = t.visitKids[:0]
 	if t.encDirty {
 		t.releaseEncryptedPages()
 		t.encDirty = false
 	}
 	t.justVerified = false
+	t.jbufTop, t.sbufTop = 0, 0
+	t.visitSideFuncs, t.visitSideErr = nil, nil
+	t.reachPage, t.reachRun = nil, nil
 	t.hintExtra = t.hintExtra[:0]
 	t.poisoned, t.tcErr, t.units = nil, nil, nil
 	t.r, t.w = nil, nil
@@ -417,9 +423,11 @@ func (t *Tree) ReleasePages() {
 // indirection while encapsulating write-end reset, caller-slice detaching, and
 // encrypted plaintext scrubbing in one place.
 type judgedScratch struct {
-	jbufs      [][]byte // judged-frame copies, one per walk depth (judgedPage)
-	sbuf       []byte   // judged sidecar copy under a judging walk
-	sbufs      [][]byte // per-hop judged sidecar copies for single-pass chain adoption
+	jbufs      [][]byte // judged-frame copies, LIFO-stacked per walk depth (judgedPage)
+	sbuf       []byte   // primary judged sidecar copy under a judging walk
+	sbufs      [][]byte // overflow/re-entrant judged sidecar copies
+	jbufTop    int      // active jbufs high-water slot across nested judged walks
+	sbufTop    int      // active sidecar slot depth across nested judged chain walks
 	putScratch []byte   // top-level Put/Delete/DeleteRange caller-slice aliasing staging buffer
 	extHeadBuf []byte   // judged overflow-head copy for relocation
 	extBodyBuf []byte   // judged overflow-body copy for relocation
@@ -427,6 +435,7 @@ type judgedScratch struct {
 
 func (s *judgedScratch) reset() {
 	s.putScratch = s.putScratch[:0]
+	s.jbufTop, s.sbufTop = 0, 0
 }
 
 func (s *judgedScratch) stagePair(a, b []byte) ([]byte, []byte) {
@@ -468,6 +477,7 @@ func (s *judgedScratch) scrubPlaintext() {
 	s.extHeadBuf = s.extHeadBuf[:0]
 	clear(s.extBodyBuf[:cap(s.extBodyBuf)])
 	s.extBodyBuf = s.extBodyBuf[:0]
+	s.jbufTop, s.sbufTop = 0, 0
 }
 
 func (t *Tree) releaseWritePages() {
@@ -491,6 +501,7 @@ func (t *Tree) releaseWritePages() {
 	t.rm.reset()
 	t.judgedScratch.reset()
 	t.rangeSurvivors = t.rangeSurvivors[:0]
+	t.refKids = t.refKids[:0]
 	t.survivorErr = nil
 	t.frameRefErr = nil
 	t.hasRetireEpoch = false

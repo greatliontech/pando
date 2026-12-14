@@ -54,6 +54,8 @@ type Cursor struct {
 	plainKbuf    []byte // plain-cursor kbuf backing array retained across mc switches
 	idx          int
 	plainWin     int // in-bounds inline step ceiling when valid && !sfxOn && mc == nil, else 0
+	stackDirty   int // high-water len(stack) written since last ReleasePages
+	entsDirty    int // high-water len(ents) written since last ReleasePages
 	valid        bool
 	encDirty     bool
 	sfxOn        bool
@@ -64,8 +66,6 @@ type Cursor struct {
 	logBuf       []byte // NextLogical's copy of the current key
 	decodeFailed bool
 	decodeSink   func(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef)
-	kidLv        *cursorLevel
-	kidSink      func(node.UnitID)
 
 	// Routing-fence short-circuit state for the currently pinned plain leaf
 	// (c.leafPage != nil). Derived lazily from c.stack on repeat SeekGE/SeekLT
@@ -130,6 +130,9 @@ func (c *Cursor) syncMC(ok bool) bool {
 	} else {
 		c.ents = c.ents[:1]
 	}
+	if c.entsDirty < 1 {
+		c.entsDirty = 1
+	}
 	ep := &c.ents[0]
 	ep.ko, ep.kl, ep.val = 0, len(m.curKey), m.val
 	if m.ve != nil {
@@ -155,6 +158,9 @@ func (c *Cursor) invalidate() {
 
 func (c *Cursor) attachMC(t *Tree) {
 	if c.mc == nil && cap(c.kbuf) > cap(c.plainKbuf) {
+		if c.encDirty || (c.t != nil && c.t.cfg.Encrypted) || t.cfg.Encrypted {
+			clear(c.plainKbuf[:cap(c.plainKbuf)])
+		}
 		c.plainKbuf = c.kbuf[:0]
 	}
 	if c.mcPool == nil {
@@ -238,7 +244,6 @@ func (c *Cursor) resolveBuffered() (rootB []byte, rootIsLeaf bool, rootEpoch uin
 func (c *Cursor) Reset(t *Tree) {
 	if c.decodeSink == nil {
 		c.decodeSink = c.onGroupEntry
-		c.kidSink = c.onBranchChild
 	}
 	c.t, c.gen = t, t.gen&^genPoisonBit
 	c.stack = c.stack[:0]
@@ -281,13 +286,15 @@ func (c *Cursor) Reset(t *Tree) {
 func (c *Cursor) ReleasePages() {
 	enc := c.encDirty || (c.t != nil && c.t.cfg.Encrypted)
 	c.encDirty = false
-	fullStack := c.stack[:cap(c.stack)]
-	for i := range fullStack {
-		fullStack[i].page = nil
+	dirtyStack := c.stack[:min(c.stackDirty, cap(c.stack))]
+	for i := range dirtyStack {
+		dirtyStack[i].page = nil
 	}
 	c.stack = c.stack[:0]
-	clear(c.ents[:cap(c.ents)])
+	c.stackDirty = 0
+	clear(c.ents[:min(c.entsDirty, cap(c.ents))])
 	c.ents = c.ents[:0]
+	c.entsDirty = 0
 	if enc {
 		clear(c.kbuf[:cap(c.kbuf)])
 		clear(c.plainKbuf[:cap(c.plainKbuf)])
@@ -301,7 +308,6 @@ func (c *Cursor) ReleasePages() {
 	c.fenceLo = c.fenceLo[:0]
 	c.fenceHi = c.fenceHi[:0]
 	c.bufMode = bufModePlain
-	c.kidLv = nil
 	c.t = nil
 	c.idx, c.plainWin = 0, 0
 	c.valid, c.sfxOn, c.sfxEmpty, c.boundsOn, c.boundsEmpty, c.err = false, false, false, false, false, nil
@@ -323,6 +329,8 @@ func (c *Cursor) ReleasePages() {
 	if c.mc != nil {
 		c.kbuf = c.plainKbuf[:0]
 		c.mc = nil
+	} else {
+		c.kbuf = c.kbuf[:0]
 	}
 }
 
@@ -452,6 +460,9 @@ func (c *Cursor) onGroupEntry(k, v []byte, ke *node.KeyExtentRef, ve *node.Exten
 	} else {
 		c.ents = append(c.ents, wEnt{})
 	}
+	if n+1 > c.entsDirty {
+		c.entsDirty = n + 1
+	}
 	ep := &c.ents[n]
 	ep.ko, ep.kl = ko, kl
 	if ve == nil {
@@ -524,6 +535,9 @@ func (c *Cursor) pushBranch(id node.UnitID, b []byte, ep uint8) *cursorLevel {
 	} else {
 		c.stack = append(c.stack, cursorLevel{})
 	}
+	if len(c.stack) > c.stackDirty {
+		c.stackDirty = len(c.stack)
+	}
 	lv := &c.stack[len(c.stack)-1]
 	lv.id, lv.page, lv.epoch = id, b, ep
 	lv.kids, lv.haveKids = lv.kids[:0], false
@@ -538,23 +552,14 @@ func (c *Cursor) parentEpoch() uint8 {
 	return c.t.rootMaxEpoch
 }
 
-func (c *Cursor) onBranchChild(kid node.UnitID) {
-	c.kidLv.kids = append(c.kidLv.kids, kid)
-}
-
 // ensureKids decodes a level's children on first need — only the
 // transition paths pay the sibling walk.
 func (c *Cursor) ensureKids(lv *cursorLevel) bool {
 	if lv.haveKids {
 		return true
 	}
-	if c.kidSink == nil {
-		c.kidSink = c.onBranchChild
-	}
-	lv.kids = lv.kids[:0]
-	c.kidLv = lv
-	err := c.t.branch.Children(&c.t.cfg, lv.page, c.kidSink)
-	c.kidLv = nil
+	var err error
+	lv.kids, err = c.t.branch.AppendChildren(&c.t.cfg, lv.page, lv.kids[:0])
 	if err != nil {
 		// A verdict fails the cursor and the level keeps no kids: a
 		// prefix of them would route the walk to a wrong leaf that

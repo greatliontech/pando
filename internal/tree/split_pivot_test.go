@@ -491,8 +491,12 @@ func TestSeparatorTruncationAvoidsVersionSuffixes(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
-			if err := tr.branch.Children(&tr.cfg, b, walk); err != nil {
+			kids, err := tr.branch.AppendChildren(&tr.cfg, b, nil)
+			if err != nil {
 				t.Fatal(err)
+			}
+			for _, kid := range kids {
+				walk(kid)
 			}
 		}
 		walk(tr.Root())
