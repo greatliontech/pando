@@ -193,12 +193,18 @@ func (m *mergeCursor) releasePages(enc bool) {
 func (m *mergeCursor) fail(err error) {
 	m.valid = false
 	m.lastFromLeaf = false
+	m.gen = ^uint64(0)
 	if m.err == nil {
 		m.err = err
 	}
 }
 
 func (m *mergeCursor) live() bool {
+	m.t.tcErr, m.t.hasReadEpoch = nil, false
+	return m.gen == m.t.gen || m.liveSlow()
+}
+
+func (m *mergeCursor) liveSlow() bool {
 	if m.err != nil {
 		return false
 	}
@@ -206,11 +212,8 @@ func (m *mergeCursor) live() bool {
 		m.fail(ErrCursorInvalidated)
 		return false
 	}
-	if err := m.t.gate(); err != nil {
-		m.fail(err)
-		return false
-	}
-	return true
+	m.fail(m.t.errPoisoned())
+	return false
 }
 
 func (m *mergeCursor) seedRoot(b []byte, isLeaf bool, ep uint8) {
@@ -684,23 +687,12 @@ func (m *mergeCursor) ancestorFrontier(depth int) ([]byte, bool) {
 	return high, ok
 }
 
-// minimum finds the newest run at the smallest pending key. The first
-// run wins ties. A cached index stays valid across leaf-only steps.
-// Under SetSuffixBounds, non-matching buffered messages are skipped in
-// place (equal keys share suffixes, so a suffix-excluded message can
-// never mask a matching key) while preserving ascending-order and
-// subtree-range checks.
+// minimum finds the earliest run holding the smallest current message key.
+// On equal keys, the lowest run index (newest ancestor / newest run) wins;
+// minKnown stays valid across leaf-only forward steps.
 func (m *mergeCursor) minimum() bool {
 	m.headRun = -1
-	sfxOn := m.sfxActive()
-	w := m.t.cfg.SuffixWidth
-	lvl := 0
 	for i := range m.runs {
-		if sfxOn {
-			for lvl+1 < len(m.lv) && i >= m.lv[lvl+1].firstRun {
-				lvl++
-			}
-		}
 		s := &m.runs[i]
 		if s.mi == s.run.n {
 			continue
@@ -708,42 +700,6 @@ func (m *mergeCursor) minimum() bool {
 		msg, ok := m.curMsg(s)
 		if !ok {
 			return false
-		}
-		if sfxOn && !m.sfx.matchKey(w, msg.Key) {
-			var ancF []byte
-			if lvl > 0 {
-				ancF, ok = m.ancestorFrontier(lvl)
-				if !ok {
-					return false
-				}
-			}
-			matched := false
-			for {
-				if ancF != nil && bytes.Compare(msg.Key, ancF) >= 0 {
-					matched = true
-					break
-				}
-				prevKey := msg.Key
-				s.mi++
-				if s.mi == s.run.n {
-					break
-				}
-				msg, ok = m.curMsg(s)
-				if !ok {
-					return false
-				}
-				if bytes.Compare(msg.Key, prevKey) < 0 {
-					m.fail(errCorruptSeekOrder)
-					return false
-				}
-				if m.sfx.matchKey(w, msg.Key) {
-					matched = true
-					break
-				}
-			}
-			if !matched {
-				continue
-			}
 		}
 		if m.headRun < 0 || bytes.Compare(msg.Key, m.runs[m.headRun].cur.Key) < 0 {
 			m.headRun = i
@@ -1053,6 +1009,10 @@ func (m *mergeCursor) stepForward() bool {
 		if !m.live() {
 			return false
 		}
+		f, ok := m.frontier()
+		if !ok {
+			return false
+		}
 		// Candidate: minimum over the leaf entry and each run's
 		// current message; the leaf window extends group by group as
 		// consumption crosses it.
@@ -1073,15 +1033,12 @@ func (m *mergeCursor) stepForward() bool {
 			if m.li >= len(m.ents) {
 				break
 			}
-			f, ok := m.frontier()
-			if !ok {
-				return false
-			}
-			if f != nil && bytes.Compare(m.entKey(m.li), f) >= 0 {
+			ek := m.entKey(m.li)
+			if f != nil && bytes.Compare(ek, f) >= 0 {
 				m.fail(errCorruptSeekOrder)
 				return false
 			}
-			if !sfxOn || m.sfx.matchKey(w, m.entKey(m.li)) {
+			if !sfxOn || m.sfx.matchKey(w, ek) {
 				break
 			}
 			m.li++
@@ -1097,24 +1054,60 @@ func (m *mergeCursor) stepForward() bool {
 			return false
 		}
 		winner := -1
-		if i := m.headRun; i >= 0 {
-			k := m.runs[i].cur.Key
-			if !haveCand || bytes.Compare(k, cand) <= 0 {
-				cand, winner, haveCand = k, i, true
+		if !sfxOn {
+			if i := m.headRun; i >= 0 {
+				k := m.runs[i].cur.Key
+				if !haveCand || bytes.Compare(k, cand) <= 0 {
+					cand, winner, haveCand = k, i, true
+				}
+			}
+		} else {
+			for m.headRun >= 0 {
+				s := &m.runs[m.headRun]
+				k := s.cur.Key
+				if haveCand && bytes.Compare(k, cand) > 0 {
+					break
+				}
+				if (f != nil && bytes.Compare(k, f) >= 0) || (hasHi && bytes.Compare(k, hi) >= 0) {
+					if !haveCand {
+						cand, winner, haveCand = k, m.headRun, true
+					}
+					break
+				}
+				if m.sfx.matchKey(w, k) {
+					cand, winner, haveCand = k, m.headRun, true
+					break
+				}
+				// Advance s across consecutive suffix-excluded messages bounded by
+				// cand, f, and hi, enforcing ascending message order on every skip.
+				for {
+					prevKey := k
+					s.mi++
+					if s.mi == s.run.n {
+						break
+					}
+					msg, ok := m.curMsg(s)
+					if !ok {
+						return false
+					}
+					k = msg.Key
+					if bytes.Compare(k, prevKey) < 0 {
+						m.fail(errCorruptSeekOrder)
+						return false
+					}
+					if (haveCand && bytes.Compare(k, cand) > 0) ||
+						(f != nil && bytes.Compare(k, f) >= 0) ||
+						(hasHi && bytes.Compare(k, hi) >= 0) ||
+						m.sfx.matchKey(w, k) {
+						break
+					}
+				}
+				if !m.minimum() {
+					return false
+				}
 			}
 		}
-		cross := !haveCand
-		var f []byte
-		if haveCand || hasHi {
-			var ok bool
-			f, ok = m.frontier()
-			if !ok {
-				return false
-			}
-			if !cross && f != nil && bytes.Compare(cand, f) >= 0 {
-				cross = true
-			}
-		}
+		cross := !haveCand || (winner >= 0 && f != nil && bytes.Compare(cand, f) >= 0)
 		if cross {
 			if hasHi && f != nil && bytes.Compare(f, hi) >= 0 {
 				m.valid = false
@@ -1702,7 +1695,13 @@ func (m *mergeCursor) NextLogical() bool {
 		msgKey = m.runs[m.headRun].cur.Key
 	}
 	prefix := m.logBuf[:len(m.logBuf)-w]
-	if m.leafPage != nil && (m.li >= len(m.ents) || bytes.Compare(m.entKey(m.li), m.logBuf) > 0) && abovePrefix(msgKey, prefix) {
+	leafReady := false
+	if m.li < len(m.ents) {
+		leafReady = bytes.Compare(m.entKey(m.li), m.logBuf) > 0
+	} else if m.grp+1 < m.nGrps {
+		leafReady = m.grpDecoded && len(m.ents) > 0 && bytes.Compare(m.entKey(len(m.ents)-1), m.logBuf) >= 0
+	}
+	if m.leafPage != nil && leafReady && abovePrefix(msgKey, prefix) {
 		f, ok := m.frontier()
 		if !ok {
 			return false

@@ -215,6 +215,44 @@ func TestTreeGetRoutingFenceProbe(t *testing.T) {
 				t.Fatalf("out-of-fence lo probe still read old hintLeaf %d (%d times)", oldHint, pr.reads[oldHint])
 			}
 
+			// Probe #5b: uncorrelated miss hysteresis (hintMiss >= 2) skips copying
+			// hintStack / arming hintFencePending until correlation returns (a second
+			// consecutive landing on the same leaf resets hintMiss=0 and arms the fence).
+			if _, ok, err := rd.Get(keys[midIdx]); err != nil || !ok {
+				t.Fatalf("hysteresis step 1: ok=%v err=%v", ok, err)
+			}
+			if _, ok, err := rd.Get(keys[nKeys-1]); err != nil || !ok {
+				t.Fatalf("hysteresis step 2: ok=%v err=%v", ok, err)
+			}
+			if rd.hintMiss < 2 || rd.hintBounds || rd.hintFenceState != hintFenceNone {
+				t.Fatalf("after >=2 uncorrelated misses: hintMiss=%d hintBounds=%v state=%d, want >=2/false/none",
+					rd.hintMiss, rd.hintBounds, rd.hintFenceState)
+			}
+			// Another uncorrelated jump stays paused (hintFenceNone):
+			if _, ok, err := rd.Get(keys[midIdx]); err != nil || !ok {
+				t.Fatalf("hysteresis step 3: ok=%v err=%v", ok, err)
+			}
+			if rd.hintMiss < 2 || rd.hintBounds || rd.hintFenceState != hintFenceNone {
+				t.Fatalf("3rd uncorrelated jump should stay paused: hintMiss=%d hintBounds=%v state=%d",
+					rd.hintMiss, rd.hintBounds, rd.hintFenceState)
+			}
+			// Landing on the SAME leaf again restores correlation (hintMiss=0, hintFencePending),
+			// and the following probe on that leaf arms [hintLo, hintHi)!
+			if _, ok, err := rd.Get(keys[midIdx+1]); err != nil || !ok {
+				t.Fatalf("hysteresis re-correlate: ok=%v err=%v", ok, err)
+			}
+			if rd.hintMiss != 0 || rd.hintFenceState != hintFencePending {
+				t.Fatalf("same-leaf landing did not re-arm pending fence: hintMiss=%d state=%d",
+					rd.hintMiss, rd.hintFenceState)
+			}
+			if _, ok, err := rd.Get(keys[midIdx]); err != nil || !ok {
+				t.Fatalf("hysteresis arm probe: ok=%v err=%v", ok, err)
+			}
+			if !rd.hintBounds || rd.hintFenceState != hintFenceNone {
+				t.Fatalf("post-hysteresis probe did not arm hintBounds: hintBounds=%v state=%d",
+					rd.hintBounds, rd.hintFenceState)
+			}
+
 			// Probe #6: ReleasePages detaches reader cleanly (Tree carries zero
 			// borrowed hint page pointers, and ResetReaderBound advances gen).
 			rd.ReleasePages()

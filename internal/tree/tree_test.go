@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"fmt"
 	"math/rand/v2"
-	"sort"
 	"strings"
 	"testing"
 
@@ -31,10 +30,11 @@ type memPager struct {
 	windowRuns int  // AllocWindowRun grants
 
 	bench       bool          // benchmark mode: skip 0xAA debug poison, flat retire/allocEnd fast path
+	lastChunk   int           // 1-slot chunkOf lookup cache
 	freeChunks  [][]byte      // chunk buffers recycled across restore()
 	retiredList []node.UnitID // flat retire log in bench mode (mirrors Pager.retired)
 	allocEnds   []node.UnitID // dense id -> allocEnd for id < benchDenseLimit in bench mode
-	frameLens   []int         // dense id -> frameLen (>0 head, -1 interior, 0 raw) in bench mode
+	frameLens   []int         // dense id -> frameLen (>0 head, -1 interior, -2 exempt follower, 0 raw) in bench mode
 }
 
 type memCheckpoint struct {
@@ -43,7 +43,10 @@ type memCheckpoint struct {
 	chunks    int
 }
 
-const benchDenseLimit = 1 << 20
+const (
+	benchDenseLimit = 1 << 20
+	memFrameExempt  = -2
+)
 
 // memChunk is one lazily allocated stretch of the page arena covering
 // ids [first, first+pages). Runs never span chunks: a run that does
@@ -99,11 +102,14 @@ func (m *memPager) allocEndOf(id node.UnitID) (node.UnitID, bool) {
 
 func (m *memPager) frameLenOf(id node.UnitID) (int, bool) {
 	if m.bench && id < benchDenseLimit {
-		if int(id) < len(m.frameLens) && m.frameLens[id] != 0 {
-			if m.frameLens[id] < 0 {
+		if int(id) < len(m.frameLens) {
+			fl := m.frameLens[id]
+			if fl > 0 {
+				return fl, true
+			}
+			if fl == -1 {
 				return 0, true
 			}
-			return m.frameLens[id], true
 		}
 		return 0, false
 	}
@@ -115,6 +121,14 @@ func (m *memPager) frameLenOf(id node.UnitID) (int, bool) {
 		return 0, true
 	}
 	return fl, true
+}
+
+func (m *memPager) isExempt(id node.UnitID) bool {
+	if m.bench && id < benchDenseLimit {
+		return int(id) < len(m.frameLens) && m.frameLens[id] == memFrameExempt
+	}
+	_, ok := m.exempt[id]
+	return ok
 }
 
 func (m *memPager) setFrameLen(id node.UnitID, fl int) {
@@ -132,11 +146,26 @@ func (m *memPager) setFrameLen(id node.UnitID, fl int) {
 }
 
 func (m *memPager) exemptOverlaps(first node.UnitID, n int) bool {
-	if n <= 0 || len(m.exempt) == 0 {
+	if n <= 0 {
 		return false
 	}
 	rem := clampUnitSetRem(first, n)
 	last := first + node.UnitID(rem-1)
+	if m.bench && first < benchDenseLimit {
+		denseLim := int(min(uint64(first)+rem, min(benchDenseLimit, uint64(len(m.frameLens)))))
+		for u := int(first); u < denseLim; u++ {
+			if m.frameLens[u] == memFrameExempt {
+				return true
+			}
+		}
+		if last < benchDenseLimit || len(m.exempt) == 0 {
+			return false
+		}
+		first = benchDenseLimit
+		rem = uint64(last - first + 1)
+	} else if len(m.exempt) == 0 {
+		return false
+	}
 	if rem <= uint64(len(m.exempt)) {
 		for i := uint64(0); i < rem; i++ {
 			if _, bad := m.exempt[first+node.UnitID(i)]; bad {
@@ -163,6 +192,9 @@ func (m *memPager) restore(cp memCheckpoint) {
 		m.chunks[i] = memChunk{}
 	}
 	m.chunks = m.chunks[:cp.chunks]
+	if m.lastChunk >= len(m.chunks) {
+		m.lastChunk = max(0, len(m.chunks)-1)
+	}
 	if m.bench && cp.next < m.next && uint64(cp.next) < uint64(len(m.allocEnds)) {
 		clear(m.allocEnds[int(cp.next):int(min(uint64(m.next), uint64(len(m.allocEnds))))])
 	}
@@ -203,11 +235,33 @@ func (m *memPager) restore(cp memCheckpoint) {
 
 // chunkOf returns the chunk holding id, nil when none does.
 func (m *memPager) chunkOf(id node.UnitID) *memChunk {
-	i := sort.Search(len(m.chunks), func(i int) bool { return m.chunks[i].first > id })
-	if i == 0 {
+	n := len(m.chunks)
+	if n == 0 {
 		return nil
 	}
-	c := &m.chunks[i-1]
+	if idx := m.lastChunk; uint(idx) < uint(n) {
+		c := &m.chunks[idx]
+		if id >= c.first && (idx+1 == n || id < m.chunks[idx+1].first) {
+			if uint64(id-c.first) < uint64(len(c.buf)/memUnitSize) {
+				return c
+			}
+			return nil
+		}
+	}
+	lo, hi := 0, n
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if m.chunks[mid].first > id {
+			hi = mid
+		} else {
+			lo = mid + 1
+		}
+	}
+	if lo == 0 {
+		return nil
+	}
+	m.lastChunk = lo - 1
+	c := &m.chunks[lo-1]
 	if uint64(id-c.first) >= uint64(len(c.buf)/memUnitSize) {
 		return nil
 	}
@@ -247,7 +301,7 @@ func (m *memPager) Readable(first node.UnitID, n int) bool {
 	if n <= 0 || first == 0 || first >= m.next || uint64(n) > uint64(m.next-first) {
 		return false
 	}
-	if _, isFollower := m.exempt[first]; isFollower {
+	if m.isExempt(first) {
 		return false
 	}
 	if fl, ok := m.frameLenOf(first); ok {
@@ -259,8 +313,7 @@ func (m *memPager) Readable(first node.UnitID, n int) bool {
 			if !ok || first >= end || uint64(n) > uint64(end-first) {
 				return false
 			}
-			_, isExt := m.exempt[first+node.UnitID(n-1)]
-			return isExt && m.slice(first, n) != nil
+			return m.isExempt(first+node.UnitID(n-1)) && m.slice(first, n) != nil
 		}
 		return false
 	}
@@ -526,8 +579,20 @@ func (m *memPager) AllocExtent(contentLen uint64) (node.UnitID, []byte, []byte) 
 	pages := 1 + int((contentLen+memUnitSize-1)/memUnitSize)
 	id, buf := m.AllocRun(pages)
 	m.setFrameLen(id, 1)
-	for i := 1; i < pages; i++ {
-		m.exempt[id+node.UnitID(i)] = struct{}{}
+	if m.bench && pages > 1 && id+1 < benchDenseLimit {
+		end := id + node.UnitID(pages)
+		denseEnd := min(end, benchDenseLimit)
+		m.setFrameLen(denseEnd-1, memFrameExempt)
+		for u := int(id + 1); u < int(denseEnd-1); u++ {
+			m.frameLens[u] = memFrameExempt
+		}
+		for u := denseEnd; u < end; u++ {
+			m.exempt[u] = struct{}{}
+		}
+	} else {
+		for i := 1; i < pages; i++ {
+			m.exempt[id+node.UnitID(i)] = struct{}{}
+		}
 	}
 	return id, buf[:memUnitSize], buf[memUnitSize:]
 }
@@ -1248,6 +1313,45 @@ func TestBenchMemPagerStraddlingDenseLimitAndRestore(t *testing.T) {
 	}
 	if _, ok := m.allocEndOf(benchDenseLimit); ok {
 		t.Fatal("restore left map half of straddling run")
+	}
+
+	// Pass 3: AllocExtent(0) (1-page head only, 0 followers) in bench mode must
+	// preserve head frameLen == 1 without marking the head unit exempt, and
+	// a multi-page AllocExtent straddling benchDenseLimit must mark dense and
+	// map follower units exempt and restore both cleanly.
+	ext0, _, body0 := m.AllocExtent(0)
+	if len(body0) != 0 || m.isExempt(ext0) || !m.Readable(ext0, 1) {
+		t.Fatalf("AllocExtent(0) corrupted head %d: exempt=%v readable=%v", ext0, m.isExempt(ext0), m.Readable(ext0, 1))
+	}
+	if _, err := m.Frame(ext0, 1); err != nil {
+		t.Fatalf("AllocExtent(0) head Frame(%d, 1) failed: %v", ext0, err)
+	}
+	m.restore(cp)
+	if m.isExempt(ext0) {
+		t.Fatalf("restore left exempt flag on %d", ext0)
+	}
+
+	// Straddling AllocExtent: head at benchDenseLimit-8, 12 followers spanning [benchDenseLimit-7 .. benchDenseLimit+4].
+	extS, _, _ := m.AllocExtent(12 * memUnitSize)
+	if extS != benchDenseLimit-8 {
+		t.Fatalf("extS=%d, want %d", extS, benchDenseLimit-8)
+	}
+	if !m.Readable(extS, 1) || !m.Readable(extS, 13) {
+		t.Fatalf("straddling extent head/run not readable")
+	}
+	for _, fUnit := range []node.UnitID{extS + 1, benchDenseLimit - 1, benchDenseLimit, extS + 12} {
+		if !m.isExempt(fUnit) || m.Readable(fUnit, 1) || m.Run(fUnit, 1) != nil {
+			t.Fatalf("follower unit %d not enforced exempt in straddling bench AllocExtent", fUnit)
+		}
+	}
+	if !m.exemptOverlaps(benchDenseLimit-2, 4) || !m.exemptOverlaps(benchDenseLimit+1, 2) {
+		t.Fatal("exemptOverlaps missed straddling dense/map followers")
+	}
+	m.restore(cp)
+	for _, fUnit := range []node.UnitID{extS + 1, benchDenseLimit - 1, benchDenseLimit, extS + 12} {
+		if m.isExempt(fUnit) {
+			t.Fatalf("restore left exempt follower %d", fUnit)
+		}
 	}
 
 	// Synthetic high-frontier leaps (1<<51 above last.first and above 1<<63)

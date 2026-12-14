@@ -1109,6 +1109,10 @@ func (t *Tree) recordHintLeaf(id node.UnitID, leafEpoch uint8, stack []hintLevel
 			t.hintMiss = 0
 		}
 		t.hintID, t.hintGen, t.hintBounds = id, t.gen, false
+		if t.hintMiss >= 2 {
+			t.hintFenceState = hintFenceNone
+			return
+		}
 	}
 	copy(t.hintStack[:], stack)
 	t.hintDepth = uint8(len(stack) + len(extra))
@@ -1341,118 +1345,22 @@ func (t *Tree) stepRoutingFence(
 	lo []byte, hasLo bool,
 	hi []byte, hasHi bool,
 ) ([]byte, bool, []byte, bool, bool, error) {
-	nsep := t.branch.SepCount(&t.cfg, b)
-	if childIdx < 0 || childIdx > nsep {
-		return lo, false, hi, false, false, errCorruptSeekOrder
+	var disarm bool
+	var err error
+	switch t.cfg.BranchType {
+	case node.PageBranchPlain:
+		lo, hasLo, hi, hasHi, disarm, err = node.StepPlainChildFence(&t.cfg, b, childIdx, lo, hasLo, hi, hasHi)
+	case node.PageBranchSegBase:
+		lo, hasLo, hi, hasHi, disarm, err = node.StepSegregatedChildFence(&t.cfg, b, childIdx, lo, hasLo, hi, hasHi)
+	case node.PageBranchSegBuffer:
+		lo, hasLo, hi, hasHi, disarm, err = node.StepBufferedChildFence(&t.cfg, b, childIdx, lo, hasLo, hi, hasHi)
+	default:
+		return lo, false, hi, false, false, t.errForeignNode(id, t.cfg.BranchType)
 	}
-	if nsep == 0 {
-		if err := t.branch.Validate(&t.cfg, b); err != nil {
-			return lo, false, hi, false, false, t.verdict(id, err)
-		}
-		return lo, hasLo, hi, hasHi, false, nil
+	if err != nil {
+		return lo, false, hi, false, false, t.verdict(id, err)
 	}
-	if childIdx > 0 {
-		s, err := t.branch.SepAt(&t.cfg, b, childIdx-1, &t.kb)
-		if err != nil {
-			return lo, false, hi, false, false, t.verdict(id, err)
-		}
-		if s.KeyExt != nil {
-			if hasLo {
-				if _, ok := node.OvfSepMustBeGreater(s.Key, lo); !ok {
-					return lo, false, hi, false, false, errCorruptSeekOrder
-				}
-			}
-			if hasHi {
-				if _, ok := node.OvfSepMustBeLess(s.Key, hi); !ok {
-					return lo, false, hi, false, false, errCorruptSeekOrder
-				}
-			}
-			return lo, false, hi, false, true, nil
-		}
-		if len(s.Key) == 0 ||
-			(hasLo && bytes.Compare(s.Key, lo) < 0) ||
-			(hasHi && bytes.Compare(s.Key, hi) >= 0) {
-			return lo, false, hi, false, false, errCorruptSeekOrder
-		}
-		lo = append(lo[:0], s.Key...)
-		hasLo = true
-	}
-	if childIdx < nsep {
-		s, err := t.branch.SepAt(&t.cfg, b, childIdx, &t.kb)
-		if err != nil {
-			return lo, false, hi, false, false, t.verdict(id, err)
-		}
-		if s.KeyExt != nil {
-			if hasLo {
-				if _, ok := node.OvfSepMustBeGreater(s.Key, lo); !ok {
-					return lo, false, hi, false, false, errCorruptSeekOrder
-				}
-			}
-			if hasHi {
-				if _, ok := node.OvfSepMustBeLess(s.Key, hi); !ok {
-					return lo, false, hi, false, false, errCorruptSeekOrder
-				}
-			}
-			return lo, false, hi, false, true, nil
-		}
-		if len(s.Key) == 0 ||
-			(hasLo && bytes.Compare(s.Key, lo) <= 0) ||
-			(hasHi && bytes.Compare(s.Key, hi) >= 0) {
-			return lo, false, hi, false, false, errCorruptSeekOrder
-		}
-		hi = append(hi[:0], s.Key...)
-		hasHi = true
-	}
-	if t.cfg.BranchType == node.PageBranchSegBase {
-		disarm, err := node.VerifySegregatedChildFence(&t.cfg, b, childIdx, lo, hi)
-		if err != nil {
-			return lo, false, hi, false, false, t.verdict(id, err)
-		}
-		return lo, hasLo, hi, hasHi, disarm, nil
-	}
-	for bLo, bHi := 0, nsep-1; bLo <= bHi; {
-		m := int(uint(bLo+bHi) >> 1)
-		if m < childIdx {
-			if m < childIdx-1 {
-				ms, err := t.branch.SepAt(&t.cfg, b, m, &t.kb)
-				if err != nil {
-					return lo, false, hi, false, false, t.verdict(id, err)
-				}
-				if ms.KeyExt != nil {
-					disarm, ok := node.OvfSepMustBeLess(ms.Key, lo)
-					if !ok {
-						return lo, false, hi, false, false, errCorruptSeekOrder
-					}
-					if disarm {
-						return lo, false, hi, false, true, nil
-					}
-				} else if len(ms.Key) == 0 || bytes.Compare(ms.Key, lo) >= 0 {
-					return lo, false, hi, false, false, errCorruptSeekOrder
-				}
-			}
-			bLo = m + 1
-		} else {
-			if m > childIdx {
-				ms, err := t.branch.SepAt(&t.cfg, b, m, &t.kb)
-				if err != nil {
-					return lo, false, hi, false, false, t.verdict(id, err)
-				}
-				if ms.KeyExt != nil {
-					disarm, ok := node.OvfSepMustBeGreater(ms.Key, hi)
-					if !ok {
-						return lo, false, hi, false, false, errCorruptSeekOrder
-					}
-					if disarm {
-						return lo, false, hi, false, true, nil
-					}
-				} else if len(ms.Key) == 0 || bytes.Compare(hi, ms.Key) >= 0 {
-					return lo, false, hi, false, false, errCorruptSeekOrder
-				}
-			}
-			bHi = m - 1
-		}
-	}
-	return lo, hasLo, hi, hasHi, false, nil
+	return lo, hasLo, hi, hasHi, disarm, nil
 }
 
 // loadHintFence materializes and validates the hinted leaf's exact routing
