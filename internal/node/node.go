@@ -509,47 +509,20 @@ func BranchTypes() [3]byte {
 // segbHeapMax, the binding term only above 32 KiB nodes. An undeclared
 // side (Config.LeafType or BranchType zero) takes every layout's term.
 func DeriveInlineT(c *Config) int {
-	t := 1 << 30
-	leafUsable := c.contentEnd() - c.contentStart()
-	switch c.LeafType {
-	case PageLeafInterleaved:
-		if v := leafUsable/2 - (7 + 12 + 16 + restartSize); v < t {
-			t = v
-		}
-	default:
-		// PageLeafSegregated (and undeclared leaf layouts) bind at 41 bytes per
-		// restart entry plus the 2-byte PrefixLen trailer, strictly tighter than
-		// PageLeafInterleaved's 39.
-		if v := (leafUsable-segPrefixLenSize)/2 - (5 + 12 + 16 + segRestartEntrySize); v < t {
-			t = v
-		}
+	usable := c.contentEnd() - c.contentStart()
+	leafT := (usable-segPrefixLenSize)/2 - (5 + 12 + 16 + segRestartEntrySize)
+	if c.LeafType == PageLeafInterleaved {
+		leafT = usable/2 - (7 + 12 + 16 + restartSize)
 	}
-	branchUsable := c.contentEnd() - (c.contentStart() + 8)
+	branchUsable := usable - 8
+	branchT := min((branchUsable-2)/2-(12+8+head4Size+2), segbHeapMax/2-keyExtSize)
 	switch c.BranchType {
 	case PageBranchPlain:
-		if v := branchUsable/2 - (12 + 8 + plainDirEntry); v < t {
-			t = v
-		}
+		branchT = branchUsable/2 - (12 + 8 + plainDirEntry)
 	case PageBranchSegBuffer:
-		if v := (branchUsable-2)/2 - (12 + 8 + 2); v < t {
-			t = v
-		}
-		if v := segbHeapMax/2 - keyExtSize; v < t {
-			t = v
-		}
-	default:
-		// PageBranchSegBase (and undeclared branch layouts) bind at 26 bytes per
-		// entry (12B keyExt + 8B ptr + 4B head + 2B offset) plus the 2-byte
-		// sentinel, strictly tighter than PageBranchPlain's 24 and
-		// PageBranchSegBuffer's 22+sentinel; segbHeapMax still caps >32 KiB nodes.
-		if v := (branchUsable-2)/2 - (12 + 8 + head4Size + 2); v < t {
-			t = v
-		}
-		if v := segbHeapMax/2 - keyExtSize; v < t {
-			t = v
-		}
+		branchT = min((branchUsable-2)/2-(12+8+2), segbHeapMax/2-keyExtSize)
 	}
-	return t
+	return min(leafT, branchT)
 }
 
 // MaxInlineVal returns the largest inline value byte length for a key of keyLen
@@ -1225,24 +1198,41 @@ func lcp(a, b []byte) int {
 	return i
 }
 
-// compareLCP compares a against b and also reports their common prefix
-// length. Kept under the inliner budget so leaf-group search inlines
-// the 8-byte word prefix scan directly.
+// copyShort copies src into dst[:len(src)] without a runtime.memmove call on
+// short separator suffixes; dst and src must not overlap. Kept under the
+// inliner budget.
+func copyShort(dst, src []byte) {
+	n := len(src)
+	if n > 16 {
+		copy(dst, src)
+	} else if n >= 8 {
+		le.PutUint64(dst, le.Uint64(src))
+		le.PutUint64(dst[n-8:], le.Uint64(src[n-8:]))
+	} else if n >= 4 {
+		le.PutUint32(dst, le.Uint32(src))
+		le.PutUint32(dst[n-4:], le.Uint32(src[n-4:]))
+	} else {
+		for i, b := range src {
+			dst[i] = b
+		}
+	}
+}
+
+// compareLCP compares a against b (returning <0, 0, or >0) and reports their
+// common prefix length. Kept under the inliner budget so leaf-group search
+// inlines the 8-byte word prefix scan directly.
 func compareLCP(a, b []byte) (cmp, l int) {
 	n := min(len(a), len(b))
-	for l+8 <= n {
+	for ; l+8 <= n; l += 8 {
 		if x := le.Uint64(a[l:]) ^ le.Uint64(b[l:]); x != 0 {
 			l += bits.TrailingZeros64(x) >> 3
 			break
 		}
-		l += 8
 	}
-	for l < n && a[l] == b[l] {
-		l++
+	for ; l < n; l++ {
+		if cmp = int(a[l]) - int(b[l]); cmp != 0 {
+			return
+		}
 	}
-	d := len(a) - len(b)
-	if l < n {
-		d = int(a[l]) - int(b[l])
-	}
-	return (d >> 63) | int(uint(-d)>>63), l
+	return len(a) - len(b), l
 }

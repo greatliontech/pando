@@ -166,8 +166,7 @@ func (l LeafSegregated) Validate(c *Config, page []byte) error {
 	if vb < cs || vb > lim {
 		return errSegShape
 	}
-	it := c.inlineT()
-	maxOvfP := it - head4Size
+	it, maxOvfP := 0, 0
 	prevVOff, prevRefs, prevExact := 0, 0, false
 	for j := 0; j < nR; j++ {
 		m := meta[restartSize*j : restartSize*(j+1)]
@@ -186,6 +185,10 @@ func (l LeafSegregated) Validate(c *Config, page []byte) error {
 		kl := int(le.Uint16(rh[1:3]))
 		voff := int(le.Uint16(rh[3:5]))
 		if flags&entryKeyExt != 0 {
+			if it == 0 {
+				it = c.inlineT()
+				maxOvfP = it - head4Size
+			}
 			if cnt != 1 || p > maxOvfP || p+kl != it || !within(voff, keyExtSize, cs, lim) || getKeyExt(content[voff:]).Len <= uint32(it) {
 				return errSegShape // an overflow restart is a singleton, its resident cut exact, key past the threshold, and head4 exact
 			}
@@ -375,8 +378,6 @@ func segbValidate(c *Config, page []byte, headStride int) error {
 		return errSegbShape
 	}
 	heap := page[hb : hb+heapEnd]
-	it := c.inlineT()
-	maxOvfP := it - headStride
 	if headStride > 0 {
 		bs := branchStart(c)
 		heads := page[bs : bs+head4Size*n]
@@ -392,10 +393,10 @@ func segbValidate(c *Config, page []byte, headStride int) error {
 				if end-off < keyExtSize {
 					return errSegbSpan
 				}
-				sufEnd = end - keyExtSize
-				if p > maxOvfP || p+(sufEnd-off) != it || getKeyExt(heap[sufEnd:]).Len <= uint32(it) {
+				if _, _, ok := segbOpenOvfSpan(c, heap[off:end], p, headStride); !ok {
 					return errSegbShape
 				}
+				sufEnd = end - keyExtSize
 			}
 			var want uint32
 			if sufEnd-off >= 4 {
@@ -420,8 +421,7 @@ func segbValidate(c *Config, page []byte, headStride int) error {
 				if end-off < keyExtSize {
 					return errSegbSpan
 				}
-				sufEnd := end - keyExtSize
-				if p > maxOvfP || p+(sufEnd-off) != it || getKeyExt(heap[sufEnd:]).Len <= uint32(it) {
+				if _, _, ok := segbOpenOvfSpan(c, heap[off:end], p, 0); !ok {
 					return errSegbShape
 				}
 			}

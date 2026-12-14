@@ -48,7 +48,7 @@ const (
 // array, the heap must fit between them, and DataEnd must equal the
 // heap's end; ok=false otherwise, the layout verdict named by the
 // caller. Each slot i <= n is then in-page by construction; a span's
-// own order is segbSpan's to check.
+// own order is segbReadSpan's to check.
 func segbDir(c *Config, page []byte) (n, p, dirBase, hb, heapEnd, ptrBase, ce int, ok bool) {
 	return segbDirAt(c, page, head4Size)
 }
@@ -77,33 +77,9 @@ func segbDirAt(c *Config, page []byte, headStride int) (n, p, dirBase, hb, heapE
 	return n, p, dirBase, hb, heapEnd, ptrBase, ce, !sentinelMarked && hb+heapEnd <= ptrBase && pageDataEnd(page) == hb+heapEnd
 }
 
-// segbSpanAt reads slot i's span [off, end) (heap-relative) and marker,
-// bounded against the heap segbDir established: ok=false when the
-// span is not ordered, overruns the heap, or is marked with a malformed
-// resident cut or extent length.
-func segbSpanAt(c *Config, page []byte, dirBase, i, p, headStride, hb, heapEnd int) (off, end int, ovf, ok bool) {
-	pair := le.Uint32(page[dirBase+2*i:])
-	off, ovf = int(pair)&0x7fff, pair&ovfMark != 0
-	end = int(pair>>16) & 0x7fff
-	if off > end || end > heapEnd {
-		return 0, 0, false, false
-	}
-	if ovf {
-		if end-off < keyExtSize {
-			return 0, 0, false, false
-		}
-		it := c.inlineT()
-		sufEnd := end - keyExtSize
-		if p > it-headStride || p+(sufEnd-off) != it || getKeyExt(page[hb+sufEnd:]).Len <= uint32(it) {
-			return 0, 0, false, false
-		}
-	}
-	return off, end, ovf, true
-}
-
 // Fit is Build's dry run: how many of ps fit one page, no page written.
 func (l BranchSegregated) Fit(c *Config, ps []Sep) int {
-	fit, _ := segbFit(c, ps, head4Size, 0)
+	fit, _, _ := segbFit(c, ps, head4Size, 0)
 	return fit
 }
 
@@ -117,16 +93,6 @@ func (l BranchSegregated) Fit(c *Config, ps []Sep) int {
 // the empty interval — the tree tier sets them from child bounds.
 func (l BranchSegregated) Build(c *Config, page []byte, ps []Sep, p0 UnitID) int {
 	return segbBuildInto(c, page, ps, p0, l.Type(), head4Size, 0)
-}
-
-// segbSpanLen is s's heap-span byte length under page prefix p: the
-// resident suffix, plus the trailing key-extent reference for overflow
-// separators (resident covers the separator from the prefix's end to T).
-func segbSpanLen(inlineT int, s Sep, p int) int {
-	if s.KeyExt != nil {
-		return min(len(s.Key), inlineT) - p + keyExtSize
-	}
-	return len(s.Key) - p
 }
 
 // segbHeapMax bounds the suffix heap's extent: directory records are
@@ -161,55 +127,73 @@ func segbPtrBase(ce, p, n int) int {
 }
 
 // segbFit computes the largest front fill of ps that fits a segregated-family
-// branch page and its resulting shared prefix length p, clamping overflow lcp
-// comparisons to <= inlineT - headStride without writing any page bytes.
-func segbFit(c *Config, ps []Sep, headStride, reserve int) (fit, p int) {
+// branch page, its resulting shared prefix length p, and whether any fitted
+// separator carries an overflow key extent, clamping overflow lcp comparisons
+// to <= inlineT - headStride without writing any page bytes.
+func segbFit(c *Config, ps []Sep, headStride, reserve int) (fit, p int, hasOvf bool) {
+	if len(ps) == 0 {
+		return 0, 0, false
+	}
 	ce := c.contentEnd()
 	bs := branchStart(c)
-	inlineT := c.inlineT()
-	base, ovf, ovfCap := 0, false, max(0, inlineT-headStride)
-	var firstKey []byte
-	if len(ps) > 0 {
-		firstKey = ps[0].Key
-		if ps[0].KeyExt != nil && len(firstKey) > inlineT {
+	slotStride := headStride + 10
+	lim0 := ce - bs - 2
+	lim := lim0
+	inlineT, ovfCap := 0, 0
+	base := 0
+	firstKey := ps[0].Key
+	if ps[0].KeyExt != nil {
+		inlineT = c.inlineT()
+		ovfCap = max(0, inlineT-headStride)
+		if len(firstKey) > inlineT {
 			firstKey = firstKey[:inlineT]
 		}
 	}
-	for k := 1; k <= len(ps); k++ {
-		s := ps[k-1]
-		sk := s.Key
-		if s.KeyExt != nil {
-			if len(sk) > inlineT {
-				sk = sk[:inlineT]
-			}
-			ovf = true
-			ovfCap = min(ovfCap, max(0, len(sk)-headStride))
+	for i := range ps {
+		k := i + 1
+		if k == 3 {
+			lim = lim0 - reserve
 		}
+		sk := ps[i].Key
+		rawLen := len(sk)
+		itemOvf := ps[i].KeyExt != nil
+		if itemOvf {
+			if inlineT == 0 {
+				inlineT = c.inlineT()
+				ovfCap = max(0, inlineT-headStride)
+			}
+			if rawLen > inlineT {
+				sk = sk[:inlineT]
+				rawLen = inlineT
+			}
+			ovfCap = min(ovfCap, max(0, rawLen-headStride))
+			rawLen += keyExtSize
+		}
+		seenOvf := hasOvf || itemOvf
 		np := 0
 		if k == 2 {
 			a := firstKey
-			if ovf && len(a) > ovfCap {
+			if seenOvf && len(a) > ovfCap {
 				a = a[:ovfCap]
 			}
 			np = lcp(a, sk)
 		} else if k > 2 && p > 0 {
-			lim := p
-			if ovf && lim > ovfCap {
-				lim = ovfCap
+			pLim := p
+			if seenOvf && pLim > ovfCap {
+				pLim = ovfCap
 			}
-			if lim > 0 {
-				np = lcp(firstKey[:lim], sk)
+			if pLim > 0 {
+				np = lcp(firstKey[:pLim], sk)
 			}
 		}
-		nb := base + segbSpanLen(inlineT, s, 0)
-		sl := segbSpanLen(inlineT, s, np)
+		nb := base + rawLen
 		heap := nb - k*np
-		if !segbFitsAt(bs, ce, np, k-1, heap-sl, sl, headStride, reserve) {
+		if heap > segbHeapMax || slotStride*k+heap+np > lim {
 			break
 		}
-		fit, p, base = k, np, nb
+		fit, p, base, hasOvf = k, np, nb, seenOvf
 	}
-	return fit, p
+	return fit, p, hasOvf
 }
 
 // segbBuildInto is the segregated build body, shared with the buffered
@@ -221,8 +205,7 @@ func segbBuildInto(c *Config, page []byte, ps []Sep, p0 UnitID, typ byte, headSt
 	}
 	ce := c.contentEnd()
 	bs := branchStart(c)
-	inlineT := c.inlineT()
-	fit, p := segbFit(c, ps, headStride, reserve)
+	fit, p, hasOvf := segbFit(c, ps, headStride, reserve)
 	if p > 0 {
 		copy(page[ce-p:ce], ps[0].Key[:p])
 	}
@@ -230,28 +213,54 @@ func segbBuildInto(c *Config, page []byte, ps []Sep, p0 UnitID, typ byte, headSt
 	dirEnd := dirBase + 2*(fit+1)
 	ho := 0
 	ptrBase := segbPtrBase(ce, p, fit)
-	for i, s := range ps[:fit] {
-		raw := uint16(ho)
-		if s.KeyExt != nil {
-			raw |= ovfMark
-			res := min(len(s.Key), inlineT) - p
-			suf := s.Key[p : p+res]
-			if headStride > 0 {
-				putHead4(page[bs+head4Size*i:], suf)
+	if !hasOvf {
+		if headStride > 0 {
+			for i := 0; i < fit; i++ {
+				suf := ps[i].Key[p:]
+				if len(suf) >= 4 {
+					le.PutUint32(page[bs+head4Size*i:], be.Uint32(suf))
+				} else {
+					putHead4(page[bs+head4Size*i:], suf)
+				}
+				le.PutUint16(page[dirBase+2*i:], uint16(ho))
+				le.PutUint64(page[ptrBase+8*i:], uint64(ps[i].Ptr))
+				copyShort(page[dirEnd+ho:], suf)
+				ho += len(suf)
 			}
-			copy(page[dirEnd+ho:], suf)
-			putKeyExt(page[dirEnd+ho+res:], *s.KeyExt)
-			ho += res + keyExtSize
 		} else {
-			suf := s.Key[p:]
-			if headStride > 0 {
-				putHead4(page[bs+head4Size*i:], suf)
+			for i := 0; i < fit; i++ {
+				suf := ps[i].Key[p:]
+				le.PutUint16(page[dirBase+2*i:], uint16(ho))
+				le.PutUint64(page[ptrBase+8*i:], uint64(ps[i].Ptr))
+				copyShort(page[dirEnd+ho:], suf)
+				ho += len(suf)
 			}
-			copy(page[dirEnd+ho:], suf)
-			ho += len(suf)
 		}
-		le.PutUint16(page[dirBase+2*i:], raw)
-		le.PutUint64(page[ptrBase+8*i:], uint64(s.Ptr))
+	} else {
+		inlineT := c.inlineT()
+		for i, s := range ps[:fit] {
+			raw := uint16(ho)
+			if s.KeyExt != nil {
+				raw |= ovfMark
+				res := min(len(s.Key), inlineT) - p
+				suf := s.Key[p : p+res]
+				if headStride > 0 {
+					putHead4(page[bs+head4Size*i:], suf)
+				}
+				copy(page[dirEnd+ho:], suf)
+				putKeyExt(page[dirEnd+ho+res:], *s.KeyExt)
+				ho += res + keyExtSize
+			} else {
+				suf := s.Key[p:]
+				if headStride > 0 {
+					putHead4(page[bs+head4Size*i:], suf)
+				}
+				copyShort(page[dirEnd+ho:], suf)
+				ho += len(suf)
+			}
+			le.PutUint16(page[dirBase+2*i:], raw)
+			le.PutUint64(page[ptrBase+8*i:], uint64(s.Ptr))
+		}
 	}
 	le.PutUint16(page[dirBase+2*fit:], uint16(ho)) // sentinel offset
 	clear(page[dirEnd+ho : ptrBase])
@@ -303,23 +312,35 @@ func segbReadSpan(page []byte, dirBase, i, hb, heapEnd int) (span []byte, ovf, o
 	return page[hb+off : hb+end], pair&ovfMark != 0, true
 }
 
-// segbCmpOvfSpan orders a marked span bounded by segbReadSpan against the
-// prefix-stripped probe t, validating the resident cut T and resolving ties
-// past T through tc.
-func segbCmpOvfSpan(c *Config, span []byte, p, headStride int, t []byte, tc TailCompare) (int, bool) {
+// segbOpenOvfSpan splits a marked span bounded by segbReadSpan into its
+// resident suffix and trailing key-extent reference, validating that the
+// resident cut lands exactly at inlineT (with at least headStride post-prefix
+// bytes) and that the extent length exceeds inlineT.
+func segbOpenOvfSpan(c *Config, span []byte, p, headStride int) ([]byte, KeyExtentRef, bool) {
 	if len(span) < keyExtSize {
-		return 0, false
+		return nil, KeyExtentRef{}, false
 	}
 	it := c.inlineT()
 	sufLen := len(span) - keyExtSize
 	if p > it-headStride || p+sufLen != it {
-		return 0, false
+		return nil, KeyExtentRef{}, false
 	}
 	ke := getKeyExt(span[sufLen:])
 	if ke.Len <= uint32(it) {
+		return nil, KeyExtentRef{}, false
+	}
+	return span[:sufLen], ke, true
+}
+
+// segbCmpOvfSpan orders a marked span bounded by segbReadSpan against the
+// prefix-stripped probe t, validating the resident cut T and resolving ties
+// past T through tc.
+func segbCmpOvfSpan(c *Config, span []byte, p, headStride int, t []byte, tc TailCompare) (int, bool) {
+	suf, ke, ok := segbOpenOvfSpan(c, span, p, headStride)
+	if !ok {
 		return 0, false
 	}
-	return cmpOvf(span[:sufLen], ke, t, tc), true
+	return cmpOvf(suf, ke, t, tc), true
 }
 
 // findIdx returns the insertion index for the prefix-stripped key t —
@@ -328,13 +349,17 @@ func segbCmpOvfSpan(c *Config, span []byte, p, headStride int, t []byte, tc Tail
 // separator heads first and touches the offset directory and suffix heap
 // only on 32-bit ties.
 func (l BranchSegregated) findIdx(c *Config, page []byte, n, p, dirBase, hb, heapEnd int, t []byte, tc TailCompare) (int, bool, error) {
-	bs := branchStart(c)
-	heads := page[bs : bs+head4Size*n]
+	bs := dirBase - head4Size*n
+	heads := page[bs:dirBase]
 	pt := head4(t)
 	lo := lowerBoundHead4(heads, pt)
 	if lo == n || getHead4At(heads, lo) != pt {
 		return lo, false, nil
 	}
+	return segbFindIdxTie(c, page, n, p, dirBase, hb, heapEnd, heads, lo, pt, t, tc)
+}
+
+func segbFindIdxTie(c *Config, page []byte, n, p, dirBase, hb, heapEnd int, heads []byte, lo int, pt uint32, t []byte, tc TailCompare) (int, bool, error) {
 	if lo+1 == n || getHead4At(heads, lo+1) != pt {
 		span, ovf, ok := segbReadSpan(page, dirBase, lo, hb, heapEnd)
 		if !ok {
@@ -420,7 +445,7 @@ func segbFindIdxNoHeads(c *Config, page []byte, n, p, dirBase, hb, heapEnd int, 
 
 // Descend returns the child covering key.
 func (l BranchSegregated) Descend(c *Config, page []byte, key []byte, tc TailCompare) (UnitID, error) {
-	_, child, err := l.DescendIdx(c, page, key, tc)
+	_, child, err := segbDescendIdx(c, page, key, tc, head4Size)
 	return child, err
 }
 
@@ -455,7 +480,12 @@ func segbDescendIdx(c *Config, page []byte, key []byte, tc TailCompare, headStri
 		err   error
 	)
 	if headStride > 0 {
-		i, exact, err = (BranchSegregated{}).findIdx(c, page, n, p, dirBase, hb, heapEnd, t, tc)
+		heads := page[dirBase-head4Size*n : dirBase]
+		pt := head4(t)
+		i = lowerBoundHead4(heads, pt)
+		if i < n && getHead4At(heads, i) == pt {
+			i, exact, err = segbFindIdxTie(c, page, n, p, dirBase, hb, heapEnd, heads, i, pt, t, tc)
+		}
 	} else {
 		i, exact, err = segbFindIdxNoHeads(c, page, n, p, dirBase, hb, heapEnd, t, tc)
 	}
@@ -523,38 +553,59 @@ func segbDecodeAll(c *Config, page []byte, kb *[]byte, sink func(s Sep), headStr
 	if !ok {
 		return errSegbLayout
 	}
+	content := page[:ce:ce]
 	if p == 0 {
 		for i := 0; i < n; i++ {
-			off, end, ovf, ok := segbSpanAt(c, page, dirBase, i, 0, headStride, hb, heapEnd)
+			span, ovf, ok := segbReadSpan(content, dirBase, i, hb, heapEnd)
 			if !ok {
 				return errSegbSpan
 			}
-			span := page[hb+off : hb+end]
-			s := Sep{Ptr: UnitID(le.Uint64(page[ptrBase+8*i:]))}
+			s := Sep{Ptr: UnitID(le.Uint64(content[ptrBase+8*i:]))}
 			if ovf {
-				ke := getKeyExt(span[len(span)-keyExtSize:])
+				var ke KeyExtentRef
+				span, ke, ok = segbOpenOvfSpan(c, span, 0, headStride)
+				if !ok {
+					return errSegbSpan
+				}
 				s.KeyExt = &ke
-				span = span[:len(span)-keyExtSize]
 			}
 			s.Key = span
 			sink(s)
 		}
 		return nil
 	}
-	buf := append((*kb)[:0], page[ce-p:ce]...)
+	buf := *kb
+	if cap(buf) < p+128 {
+		buf = make([]byte, 0, max(128, p+128))
+	} else {
+		buf = buf[:0]
+	}
+	buf = append(buf, content[ce-p:ce]...)
 	for i := 0; i < n; i++ {
-		off, end, ovf, ok := segbSpanAt(c, page, dirBase, i, p, headStride, hb, heapEnd)
+		span, ovf, ok := segbReadSpan(content, dirBase, i, hb, heapEnd)
 		if !ok {
 			return errSegbSpan
 		}
-		span := page[hb+off : hb+end]
-		s := Sep{Ptr: UnitID(le.Uint64(page[ptrBase+8*i:]))}
+		s := Sep{Ptr: UnitID(le.Uint64(content[ptrBase+8*i:]))}
 		if ovf {
-			ke := getKeyExt(span[len(span)-keyExtSize:])
+			var ke KeyExtentRef
+			span, ke, ok = segbOpenOvfSpan(c, span, p, headStride)
+			if !ok {
+				return errSegbSpan
+			}
 			s.KeyExt = &ke
-			span = span[:len(span)-keyExtSize]
 		}
-		buf = append(buf[:p], span...)
+		if sl := len(span); sl <= 32 && cap(span) >= 32 && p+32 <= cap(buf) {
+			src := span[:32]
+			dst := buf[p : p+32]
+			le.PutUint64(dst[0:8], le.Uint64(src[0:8]))
+			le.PutUint64(dst[8:16], le.Uint64(src[8:16]))
+			le.PutUint64(dst[16:24], le.Uint64(src[16:24]))
+			le.PutUint64(dst[24:32], le.Uint64(src[24:32]))
+			buf = buf[:p+sl]
+		} else {
+			buf = append(buf[:p], span...)
+		}
 		s.Key = buf
 		sink(s)
 	}
@@ -694,8 +745,14 @@ func segbChildAt(c *Config, page []byte, ci, headStride int) (UnitID, error) {
 		return ptr0(c, page), nil
 	}
 	i := ci - 1
-	if _, _, _, ok := segbSpanAt(c, page, dirBase, i, p, headStride, hb, heapEnd); !ok {
+	span, ovf, ok := segbReadSpan(page, dirBase, i, hb, heapEnd)
+	if !ok {
 		return 0, errSegbSpan
+	}
+	if ovf {
+		if _, _, ok = segbOpenOvfSpan(c, span, p, headStride); !ok {
+			return 0, errSegbSpan
+		}
 	}
 	return UnitID(le.Uint64(page[ce-p-8*(n-i):])), nil
 }
@@ -710,7 +767,7 @@ func (l BranchSegregated) SepAt(c *Config, page []byte, i int, kb *[]byte) (Sep,
 }
 
 func segbSepAt(c *Config, page []byte, i int, kb *[]byte, headStride int) (Sep, error) {
-	// segbDirAt's and segbSpanAt's bodies in line: the cursor reads one
+	// segbDirAt's and segbReadSpan's bodies in line: the cursor reads one
 	// separator per sibling through here (the call layers measured).
 	if len(page) < c.PageSize {
 		return Sep{}, errSegbLayout
@@ -731,25 +788,15 @@ func segbSepAt(c *Config, page []byte, i int, kb *[]byte, headStride int) (Sep, 
 	if i < 0 || i >= n {
 		return Sep{}, errSegbIndex
 	}
-	pair := le.Uint32(page[dirBase+2*i:])
-	off, ovf := int(pair)&0x7fff, pair&ovfMark != 0
-	end := int(pair>>16) & 0x7fff
-	if off > end || end > heapEnd {
+	span, ovf, ok := segbReadSpan(page, dirBase, i, hb, heapEnd)
+	if !ok {
 		return Sep{}, errSegbSpan
 	}
-	span := page[hb+off : hb+end]
 	s := Sep{Ptr: UnitID(le.Uint64(page[ce-p-8*(n-i):]))}
 	if ovf {
-		if len(span) < keyExtSize {
-			return Sep{}, errSegbSpan
-		}
-		it := c.inlineT()
-		span = span[:len(span)-keyExtSize]
-		if p > it-headStride || p+len(span) != it {
-			return Sep{}, errSegbSpan
-		}
-		ke := getKeyExt(page[hb+end-keyExtSize:])
-		if ke.Len <= uint32(it) {
+		var ke KeyExtentRef
+		span, ke, ok = segbOpenOvfSpan(c, span, p, headStride)
+		if !ok {
 			return Sep{}, errSegbSpan
 		}
 		s.KeyExt = &ke
@@ -882,12 +929,15 @@ func segbVerifyHead4ChildPivots(
 	}
 
 	checkPivotLtLo := func(m int) (bool, error) {
-		off, end, ovf, spanOK := segbSpanAt(c, page, dirBase, m, p, head4Size, hb, heapEnd)
+		suf, ovf, spanOK := segbReadSpan(page, dirBase, m, hb, heapEnd)
 		if !spanOK {
 			return false, errSegbSpan
 		}
 		if ovf {
-			suf := page[hb+off : hb+end-keyExtSize]
+			suf, _, spanOK = segbOpenOvfSpan(c, suf, p, head4Size)
+			if !spanOK {
+				return false, errSegbSpan
+			}
 			if getHead4At(heads, m) != head4(suf) {
 				return false, errSegbShape
 			}
@@ -897,7 +947,6 @@ func segbVerifyHead4ChildPivots(
 			}
 			return disarm, nil
 		}
-		suf := page[hb+off : hb+end]
 		if (p == 0 && len(suf) == 0) || getHead4At(heads, m) != head4(suf) || bytes.Compare(suf, loT) >= 0 {
 			return false, errSegbShape
 		}
@@ -905,12 +954,15 @@ func segbVerifyHead4ChildPivots(
 	}
 
 	checkPivotGtHi := func(m int) (bool, error) {
-		off, end, ovf, spanOK := segbSpanAt(c, page, dirBase, m, p, head4Size, hb, heapEnd)
+		suf, ovf, spanOK := segbReadSpan(page, dirBase, m, hb, heapEnd)
 		if !spanOK {
 			return false, errSegbSpan
 		}
 		if ovf {
-			suf := page[hb+off : hb+end-keyExtSize]
+			suf, _, spanOK = segbOpenOvfSpan(c, suf, p, head4Size)
+			if !spanOK {
+				return false, errSegbSpan
+			}
 			if getHead4At(heads, m) != head4(suf) {
 				return false, errSegbShape
 			}
@@ -920,7 +972,6 @@ func segbVerifyHead4ChildPivots(
 			}
 			return disarm, nil
 		}
-		suf := page[hb+off : hb+end]
 		if (p == 0 && len(suf) == 0) || getHead4At(heads, m) != head4(suf) || bytes.Compare(hiT, suf) >= 0 {
 			return false, errSegbShape
 		}
@@ -1071,12 +1122,15 @@ func segbStepChildFence(
 	var loT, hiT []byte
 
 	if childIdx > 0 {
-		off, end, ovf, spanOK := segbSpanAt(c, page, dirBase, childIdx-1, p, headStride, hb, heapEnd)
+		suf, ovf, spanOK := segbReadSpan(page, dirBase, childIdx-1, hb, heapEnd)
 		if !spanOK {
 			return lo, false, hi, false, false, errSegbSpan
 		}
 		if ovf {
-			suf := page[hb+off : hb+end-keyExtSize]
+			suf, _, spanOK = segbOpenOvfSpan(c, suf, p, headStride)
+			if !spanOK {
+				return lo, false, hi, false, false, errSegbSpan
+			}
 			if hasLo {
 				if _, ok := ovfPrefixSufMustBeGreater(prefix, suf, lo); !ok {
 					return lo, false, hi, false, false, errFenceOrder
@@ -1089,7 +1143,6 @@ func segbStepChildFence(
 			}
 			return lo, false, hi, false, true, nil
 		}
-		suf := page[hb+off : hb+end]
 		if p+len(suf) == 0 ||
 			(hasLo && comparePrefixSuf(prefix, suf, lo) < 0) ||
 			(hasHi && comparePrefixSuf(prefix, suf, hi) >= 0) {
@@ -1099,12 +1152,15 @@ func segbStepChildFence(
 	}
 
 	if childIdx < n {
-		off, end, ovf, spanOK := segbSpanAt(c, page, dirBase, childIdx, p, headStride, hb, heapEnd)
+		suf, ovf, spanOK := segbReadSpan(page, dirBase, childIdx, hb, heapEnd)
 		if !spanOK {
 			return lo, false, hi, false, false, errSegbSpan
 		}
 		if ovf {
-			suf := page[hb+off : hb+end-keyExtSize]
+			suf, _, spanOK = segbOpenOvfSpan(c, suf, p, headStride)
+			if !spanOK {
+				return lo, false, hi, false, false, errSegbSpan
+			}
 			if childIdx > 0 {
 				if _, ok := OvfSepMustBeGreater(suf, loT); !ok {
 					return lo, false, hi, false, false, errFenceOrder
@@ -1121,7 +1177,6 @@ func segbStepChildFence(
 			}
 			return lo, false, hi, false, true, nil
 		}
-		suf := page[hb+off : hb+end]
 		if p+len(suf) == 0 ||
 			(childIdx > 0 && bytes.Compare(suf, loT) <= 0) ||
 			(childIdx == 0 && hasLo && comparePrefixSuf(prefix, suf, lo) <= 0) ||
@@ -1141,12 +1196,15 @@ func segbStepChildFence(
 			m := int(uint(bLo+bHi) >> 1)
 			if m < childIdx {
 				if m < childIdx-1 {
-					off, end, ovf, spanOK := segbSpanAt(c, page, dirBase, m, p, 0, hb, heapEnd)
+					suf, ovf, spanOK := segbReadSpan(page, dirBase, m, hb, heapEnd)
 					if !spanOK {
 						return lo, false, hi, false, false, errSegbSpan
 					}
 					if ovf {
-						suf := page[hb+off : hb+end-keyExtSize]
+						suf, _, spanOK = segbOpenOvfSpan(c, suf, p, 0)
+						if !spanOK {
+							return lo, false, hi, false, false, errSegbSpan
+						}
 						disarm, ok := OvfSepMustBeLess(suf, loT)
 						if !ok {
 							return lo, false, hi, false, false, errFenceOrder
@@ -1154,22 +1212,22 @@ func segbStepChildFence(
 						if disarm {
 							return lo, false, hi, false, true, nil
 						}
-					} else {
-						suf := page[hb+off : hb+end]
-						if p+len(suf) == 0 || bytes.Compare(suf, loT) >= 0 {
-							return lo, false, hi, false, false, errFenceOrder
-						}
+					} else if p+len(suf) == 0 || bytes.Compare(suf, loT) >= 0 {
+						return lo, false, hi, false, false, errFenceOrder
 					}
 				}
 				bLo = m + 1
 			} else {
 				if m > childIdx {
-					off, end, ovf, spanOK := segbSpanAt(c, page, dirBase, m, p, 0, hb, heapEnd)
+					suf, ovf, spanOK := segbReadSpan(page, dirBase, m, hb, heapEnd)
 					if !spanOK {
 						return lo, false, hi, false, false, errSegbSpan
 					}
 					if ovf {
-						suf := page[hb+off : hb+end-keyExtSize]
+						suf, _, spanOK = segbOpenOvfSpan(c, suf, p, 0)
+						if !spanOK {
+							return lo, false, hi, false, false, errSegbSpan
+						}
 						disarm, ok := OvfSepMustBeGreater(suf, hiT)
 						if !ok {
 							return lo, false, hi, false, false, errFenceOrder
@@ -1177,11 +1235,8 @@ func segbStepChildFence(
 						if disarm {
 							return lo, false, hi, false, true, nil
 						}
-					} else {
-						suf := page[hb+off : hb+end]
-						if p+len(suf) == 0 || bytes.Compare(hiT, suf) >= 0 {
-							return lo, false, hi, false, false, errFenceOrder
-						}
+					} else if p+len(suf) == 0 || bytes.Compare(hiT, suf) >= 0 {
+						return lo, false, hi, false, false, errFenceOrder
 					}
 				}
 				bHi = m - 1

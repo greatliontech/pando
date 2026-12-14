@@ -62,19 +62,16 @@ func segContentLen(e Entry) int {
 // and SharedPrefix base prefixBase. ok=false on a short page, a non-zero
 // prefix on an empty page, or a trailer reaching into the header.
 func segLeafTable(c *Config, page []byte) (nR, p, lim, headsBase, prefixBase int, ok bool) {
-	if len(page) < c.PageSize {
-		return 0, 0, 0, 0, 0, false
+	if len(page) >= c.PageSize {
+		prefixBase = c.contentEnd() - segPrefixLenSize
+		nR = int(le.Uint16(page[4:]))
+		p = int(le.Uint16(page[prefixBase:]))
+		prefixBase -= p
+		headsBase = prefixBase - head4Size*nR
+		lim = headsBase - restartSize*nR
+		ok = (nR > 0 || p == 0) && lim >= c.contentStart()
 	}
-	ce := c.contentEnd()
-	nR = pageRestarts(page)
-	p = int(le.Uint16(page[ce-segPrefixLenSize:]))
-	if nR == 0 && p != 0 {
-		return 0, 0, 0, 0, 0, false
-	}
-	prefixBase = ce - segPrefixLenSize - p
-	headsBase = prefixBase - head4Size*nR
-	lim = headsBase - restartSize*nR
-	return nR, p, lim, headsBase, prefixBase, lim >= c.contentStart()
+	return
 }
 
 func segRestartOff(p []byte, lim, j int) int {
@@ -158,20 +155,17 @@ func segEntryVOff(p []byte, off int, restart bool) int {
 // the j+1 slot is consulted. ok=false when the successor's header does
 // not lie inside [lo, lim).
 func segValBound(p []byte, nextOff, rem, j, nR, lo, lim int) (int, bool) {
-	if rem > 0 {
-		if !within(nextOff, 7, lo, lim) {
-			return 0, false
+	pos, need := nextOff, 7
+	if rem <= 0 {
+		if j+1 >= nR {
+			return lim, true
 		}
-		return segEntryVOff(p, nextOff, false), true
+		pos, need = int(le.Uint16(p[lim+restartSize*(j+1):])), 5
 	}
-	if j+1 < nR {
-		no := segRestartOff(p, lim, j+1)
-		if !within(no, 5, lo, lim) {
-			return 0, false
-		}
-		return segEntryVOff(p, no, true), true
+	if pos < lo || pos+need > lim {
+		return 0, false
 	}
-	return lim, true
+	return int(le.Uint16(p[pos+need-2:])), true
 }
 
 // segEntryContent decodes the value-region content [voff, bound) per
@@ -246,12 +240,13 @@ func segSeekTail(c *Config, page []byte, cs, nR, p, lim, headsBase int, tail []b
 	probeHead := head4(tail)
 	heads := page[headsBase : headsBase+head4Size*nR]
 	ub := upperBoundHead4(heads, probeHead)
-	if ub == 0 {
-		return -1, true
-	}
-	if getHead4At(heads, ub-1) < probeHead {
+	if ub == 0 || getHead4At(heads, ub-1) < probeHead {
 		return ub - 1, true
 	}
+	return segSeekTailTie(c, page, cs, p, lim, heads, ub, probeHead, tail, tc)
+}
+
+func segSeekTailTie(c *Config, page []byte, cs, p, lim int, heads []byte, ub int, probeHead uint32, tail []byte, tc TailCompare) (int, bool) {
 	if ub == 1 || getHead4At(heads, ub-2) < probeHead {
 		cc, ok := segCmpRestartTail(c, page, segRestartOff(page, lim, ub-1), p, cs, lim, tail, tc)
 		if !ok {
@@ -569,8 +564,17 @@ func segSearchVal(p []byte, flags byte, voff, bound, lo, lim int) (val []byte, v
 // corruption checks). Hand-flattened per the search profile.
 func (l LeafSegregated) Search(c *Config, page []byte, key []byte, kb *[]byte, tc TailCompare) ([]byte, ExtentRef, bool, bool, error) {
 	_ = kb
-	nR, p, lim, headsBase, prefixBase, ok := segLeafTable(c, page)
-	if !ok {
+	if len(page) < c.PageSize {
+		return nil, ExtentRef{}, false, false, errSegTable
+	}
+	ce := c.contentEnd() - segPrefixLenSize
+	cs := c.contentStart()
+	nR := int(le.Uint16(page[4:]))
+	p := int(le.Uint16(page[ce:]))
+	prefixBase := ce - p
+	headsBase := prefixBase - head4Size*nR
+	lim := headsBase - restartSize*nR
+	if (nR == 0 && p != 0) || lim < cs {
 		return nil, ExtentRef{}, false, false, errSegTable
 	}
 	if nR == 0 {
@@ -578,15 +582,21 @@ func (l LeafSegregated) Search(c *Config, page []byte, key []byte, kb *[]byte, t
 	}
 	tail := key
 	if p > 0 {
-		if len(key) < p || !bytes.Equal(key[:p], page[prefixBase:prefixBase+p]) {
+		if len(key) < p || !bytes.Equal(key[:p], page[prefixBase:ce]) {
 			return nil, ExtentRef{}, false, false, nil
 		}
 		tail = key[p:]
 	}
-	cs := c.contentStart()
-	j, ok := segSeekTail(c, page, cs, nR, p, lim, headsBase, tail, tc)
-	if !ok {
-		return nil, ExtentRef{}, false, false, errSegEntry
+	heads := page[headsBase:prefixBase]
+	probeHead := head4(tail)
+	ub := upperBoundHead4(heads, probeHead)
+	j := ub - 1
+	if ub > 0 && getHead4At(heads, j) == probeHead {
+		var ok bool
+		j, ok = segSeekTailTie(c, page, cs, p, lim, heads, ub, probeHead, tail, tc)
+		if !ok {
+			return nil, ExtentRef{}, false, false, errSegEntry
+		}
 	}
 	if j < 0 {
 		return nil, ExtentRef{}, false, false, nil

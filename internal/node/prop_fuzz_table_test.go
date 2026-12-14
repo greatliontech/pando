@@ -1073,8 +1073,8 @@ func TestLCPAndCompareLCPWordBoundaries(t *testing.T) {
 				t.Fatalf("LCP(%d,%d) = %d, want %d", la, lb, got, wantL)
 			}
 			cmp, gotCL := compareLCP(base, b)
-			if cmp != bytes.Compare(base, b) || gotCL != wantL {
-				t.Fatalf("compareLCP(%d,%d) = (%d,%d), want (%d,%d)", la, lb, cmp, gotCL, bytes.Compare(base, b), wantL)
+			if signInt(cmp) != bytes.Compare(base, b) || gotCL != wantL {
+				t.Fatalf("compareLCP(%d,%d) = (%d,%d), want sign %d lcp %d", la, lb, cmp, gotCL, bytes.Compare(base, b), wantL)
 			}
 		}
 		// Single-byte mismatch at every offset 0..la-1 with high-bit boundary bytes.
@@ -1088,11 +1088,11 @@ func TestLCPAndCompareLCPWordBoundaries(t *testing.T) {
 				if got := LCP(base, b); got != pos {
 					t.Fatalf("len=%d pos=%d: LCP=%d, want %d", la, pos, got, pos)
 				}
-				if cmp, gotCL := compareLCP(base, b); cmp != -1 || gotCL != pos {
-					t.Fatalf("len=%d pos=%d (<): compareLCP=(%d,%d), want (-1,%d)", la, pos, cmp, gotCL, pos)
+				if cmp, gotCL := compareLCP(base, b); cmp >= 0 || gotCL != pos {
+					t.Fatalf("len=%d pos=%d (<): compareLCP=(%d,%d), want (<0,%d)", la, pos, cmp, gotCL, pos)
 				}
-				if cmp, gotCL := compareLCP(b, base); cmp != 1 || gotCL != pos {
-					t.Fatalf("len=%d pos=%d (>): compareLCP=(%d,%d), want (1,%d)", la, pos, cmp, gotCL, pos)
+				if cmp, gotCL := compareLCP(b, base); cmp <= 0 || gotCL != pos {
+					t.Fatalf("len=%d pos=%d (>): compareLCP=(%d,%d), want (>0,%d)", la, pos, cmp, gotCL, pos)
 				}
 				base[pos] = aPos
 			}
@@ -1110,8 +1110,8 @@ func TestLCPAndCompareLCPWordBoundaries(t *testing.T) {
 			rt.Fatalf("LCP = %d, want %d", got, wantL)
 		}
 		cmp, gotCL := compareLCP(a, b)
-		if cmp != bytes.Compare(a, b) || gotCL != wantL {
-			rt.Fatalf("compareLCP = (%d,%d), want (%d,%d)", cmp, gotCL, bytes.Compare(a, b), wantL)
+		if signInt(cmp) != bytes.Compare(a, b) || gotCL != wantL {
+			rt.Fatalf("compareLCP = (%d,%d), want sign %d lcp %d", cmp, gotCL, bytes.Compare(a, b), wantL)
 		}
 	})
 
@@ -1124,6 +1124,206 @@ func TestLCPAndCompareLCPWordBoundaries(t *testing.T) {
 	out := AdjacentLCPs(dirty[:0], es)
 	if len(out) != 3 || out[0] != 0 || out[1] != 13 || out[2] != 9 {
 		t.Fatalf("AdjacentLCPs dirty reuse = %v, want [0 13 9]", out)
+	}
+}
+
+func signInt(x int) int {
+	if x < 0 {
+		return -1
+	}
+	if x > 0 {
+		return 1
+	}
+	return 0
+}
+
+func TestCopyShortAndSegbDecodeAllSpanBoundaries(t *testing.T) {
+	for n := 0; n <= 48; n++ {
+		src := make([]byte, n)
+		for i := range src {
+			src[i] = byte(0xa3 + i*29)
+		}
+		sentinel := byte(0x5c)
+		dst := bytes.Repeat([]byte{sentinel}, n+16)
+		copyShort(dst[4:], src)
+		for i := 0; i < 4; i++ {
+			if dst[i] != sentinel {
+				t.Fatalf("n=%d: prefix guard clobbered at %d: %#x", n, i, dst[i])
+			}
+		}
+		if !bytes.Equal(dst[4:4+n], src) {
+			t.Fatalf("n=%d: copyShort = %x, want %x", n, dst[4:4+n], src)
+		}
+		for i := 4 + n; i < len(dst); i++ {
+			if dst[i] != sentinel {
+				t.Fatalf("n=%d: suffix guard clobbered at %d: %#x", n, i, dst[i])
+			}
+		}
+	}
+
+	// Exercise segbDecodeAll across prefix lengths p in {0, 1, 2, 16, 40},
+	// separator counts n in {2, 3, 4, 8} (covering both cap(span) < 32 when
+	// p + 8*n < 32 and the 32-byte word-copy fast path when cap(span) >= 32),
+	// suffix lengths spanning 1..40, and sub-sliced pages with extra backing
+	// capacity past PageSize.
+	for _, layout := range []branch{BranchSegregated{}, BranchBuffered{}} {
+		for _, pLen := range []int{0, 1, 2, 16, 40} {
+			pfx := bytes.Repeat([]byte{'P'}, pLen)
+			for _, n := range []int{2, 3, 4, 8} {
+				for _, sufLen := range []int{1, 2, 3, 4, 7, 8, 15, 16, 31, 32, 33, 40} {
+					cfg := testConfig(0)
+					cfg.InlineT = 128
+					seps := make([]Sep, n)
+					for i := 0; i < n; i++ {
+						suf := make([]byte, sufLen)
+						suf[0] = byte('A' + i)
+						for j := 1; j < sufLen; j++ {
+							suf[j] = byte('a' + (i+j)%23)
+						}
+						seps[i] = Sep{
+							Key: append(bytes.Clone(pfx), suf...),
+							Ptr: UnitID(100 + i),
+						}
+					}
+					backing := bytes.Repeat([]byte{0xee}, cfg.PageSize+64)
+					page := backing[:cfg.PageSize]
+					if got := layout.Build(cfg, page, seps, 99); got != n {
+						t.Fatalf("type=%#x p=%d n=%d suf=%d: Build=%d", layout.Type(), pLen, n, sufLen, got)
+					}
+					var kb []byte
+					var decoded []Sep
+					if err := layout.DecodeAll(cfg, page, &kb, func(s Sep) {
+						decoded = append(decoded, Sep{Key: bytes.Clone(s.Key), Ptr: s.Ptr, KeyExt: s.KeyExt})
+					}); err != nil {
+						t.Fatalf("type=%#x p=%d n=%d suf=%d: DecodeAll err=%v", layout.Type(), pLen, n, sufLen, err)
+					}
+					if len(decoded) != n {
+						t.Fatalf("decoded len=%d, want %d", len(decoded), n)
+					}
+					for i := range seps {
+						if !bytes.Equal(decoded[i].Key, seps[i].Key) || decoded[i].Ptr != seps[i].Ptr || decoded[i].KeyExt != nil {
+							t.Fatalf("type=%#x p=%d n=%d suf=%d i=%d: got (%x,%d), want (%x,%d)",
+								layout.Type(), pLen, n, sufLen, i, decoded[i].Key, decoded[i].Ptr, seps[i].Key, seps[i].Ptr)
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// Brim-full n=2 pages (freeGap == 0, hb + heapEnd == ptrBase) sweep
+	// cap(span_1) = p + 16 + len(suf_1) directly across {18, 30, 31, 32, 33, 34}
+	// right against ce (both Checksums=true and Checksums=false where ce == PageSize),
+	// pinning both cap(span) < 32 fallback and content := page[:ce:ce] bounding.
+	for _, layout := range []struct {
+		br         branch
+		headStride int
+		validate   func(*Config, []byte) error
+	}{
+		{BranchSegregated{}, head4Size, (BranchSegregated{}).Validate},
+		{BranchBuffered{}, 0, (BranchBuffered{}).Validate},
+	} {
+		for _, checksums := range []bool{true, false} {
+			for _, pLen := range []int{1, 2} {
+				pfx := bytes.Repeat([]byte{'P'}, pLen)
+				for _, suf1Len := range []int{1, 13, 14, 15, 16, 17} {
+					cfg := &Config{PageSize: 4096, GroupTarget: 16, Checksums: checksums}
+					ce := cfg.contentEnd()
+					hb := branchStart(cfg) + layout.headStride*2 + 2*3
+					ptrBase := ce - pLen - 8*2
+					suf0Len := (ptrBase - hb) - suf1Len
+					suf0 := append([]byte{'A'}, bytes.Repeat([]byte{'x'}, suf0Len-1)...)
+					suf1 := append([]byte{'B'}, bytes.Repeat([]byte{'y'}, suf1Len-1)...)
+					seps := []Sep{
+						{Key: append(bytes.Clone(pfx), suf0...), Ptr: 201},
+						{Key: append(bytes.Clone(pfx), suf1...), Ptr: 202},
+					}
+					for _, extraCap := range []bool{false, true} {
+						var page []byte
+						var backing []byte
+						if extraCap {
+							backing = bytes.Repeat([]byte{0xee}, cfg.PageSize+64)
+							page = backing[:cfg.PageSize]
+						} else {
+							raw := make([]byte, cfg.PageSize)
+							page = raw[:cfg.PageSize:cfg.PageSize]
+						}
+						if got := layout.br.Build(cfg, page, seps, 200); got != 2 {
+							t.Fatalf("brim-full type=%#x csum=%v p=%d suf1=%d: Build=%d, want 2",
+								layout.br.Type(), checksums, pLen, suf1Len, got)
+						}
+						if gotDE := pageDataEnd(page); gotDE != ptrBase {
+							t.Fatalf("brim-full DataEnd=%d, want ptrBase=%d (freeGap=0)", gotDE, ptrBase)
+						}
+						if err := layout.validate(cfg, page); err != nil {
+							t.Fatalf("brim-full Validate: %v", err)
+						}
+						if extraCap {
+							for k := ce; k < len(backing); k++ {
+								backing[k] = 0xee
+							}
+						} else if ce < len(page) {
+							for k := ce; k < len(page); k++ {
+								page[k] = 0xee
+							}
+						}
+						kb := make([]byte, 0, 256)
+						var decoded []Sep
+						if err := layout.br.DecodeAll(cfg, page, &kb, func(s Sep) {
+							decoded = append(decoded, Sep{Key: bytes.Clone(s.Key), Ptr: s.Ptr})
+						}); err != nil {
+							t.Fatalf("brim-full DecodeAll: %v", err)
+						}
+						if bytes.IndexByte(kb[:cap(kb)], 0xee) >= 0 {
+							t.Fatalf("brim-full DecodeAll leaked trailer/backing byte 0xee past ce into kb[:cap]")
+						}
+						if len(decoded) != 2 ||
+							!bytes.Equal(decoded[0].Key, seps[0].Key) || decoded[0].Ptr != 201 ||
+							!bytes.Equal(decoded[1].Key, seps[1].Key) || decoded[1].Ptr != 202 {
+							t.Fatalf("brim-full DecodeAll mismatch for p=%d suf1=%d", pLen, suf1Len)
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// Exercise LeafSegregated.Search's inlined trailer check on an empty page
+	// (positive control: nR == 0, p == 0 -> clean miss) vs a corrupted non-zero
+	// PrefixLen on an empty page (negative control: nR == 0, p != 0 -> errSegTable),
+	// and pin segbFit's k==3 BufferReserve boundary (first two separators always
+	// exempt, third subject to BufferReserve).
+	{
+		cfg := testConfig(0)
+		emptyPage := make([]byte, cfg.PageSize)
+		(LeafSegregated{}).Build(cfg, emptyPage, nil)
+		var kb []byte
+		if _, _, _, ok, err := (LeafSegregated{}).Search(cfg, emptyPage, []byte("k"), &kb, nil); err != nil || ok {
+			t.Fatalf("empty page Search = (ok=%v, err=%v), want (false, nil)", ok, err)
+		}
+		corrupt := bytes.Clone(emptyPage)
+		le.PutUint16(corrupt[cfg.contentEnd()-segPrefixLenSize:], 1)
+		if _, _, _, ok, err := (LeafSegregated{}).Search(cfg, corrupt, []byte("k"), &kb, nil); err != errSegTable || ok {
+			t.Fatalf("empty page p=1 Search = (ok=%v, err=%v), want (false, %v)", ok, err, errSegTable)
+		}
+
+		resCfg := testConfig(0)
+		resCfg.BufferReserve = uint16(resCfg.PageSize - 40)
+		seps3 := []Sep{
+			{Key: []byte("aaa"), Ptr: 10},
+			{Key: []byte("bbb"), Ptr: 20},
+			{Key: []byte("ccc"), Ptr: 30},
+		}
+		bufPage := make([]byte, resCfg.PageSize)
+		if got := (BranchBuffered{}).Build(resCfg, bufPage, seps3, 1); got != 3 {
+			t.Fatalf("unreserved Build(3) = %d, want 3", got)
+		}
+		if got := (BranchBuffered{}).FitPacked(resCfg, seps3); got != 2 {
+			t.Fatalf("reserved FitPacked(3) = %d, want 2", got)
+		}
+		if got := (BranchBuffered{}).BuildPacked(resCfg, bufPage, seps3, 1); got != 2 {
+			t.Fatalf("reserved BuildPacked(3) = %d, want 2", got)
+		}
 	}
 }
 

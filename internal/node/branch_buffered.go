@@ -783,14 +783,14 @@ func fenceSkip(page []byte, fb int, key []byte) (skip, ok bool) {
 
 // Fit is Build's dry run: how many of ps fit one page, no page written.
 func (l BranchBuffered) Fit(c *Config, ps []Sep) int {
-	fit, _ := segbFit(c, ps, 0, 0)
+	fit, _, _ := segbFit(c, ps, 0, 0)
 	return fit
 }
 
 // FitPacked is BuildPacked's dry run: how many of ps fit one page subject
 // to the tree's free-gap target, no page written.
 func (l BranchBuffered) FitPacked(c *Config, ps []Sep) int {
-	fit, _ := segbFit(c, ps, 0, int(c.BufferReserve))
+	fit, _, _ := segbFit(c, ps, 0, int(c.BufferReserve))
 	return fit
 }
 
