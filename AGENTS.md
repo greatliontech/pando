@@ -10,10 +10,9 @@ Import DAG: `internal/file` and `internal/node` are leaves; `internal/pager -> {
 - **`internal/tree`** (`-> {node}`): Copy-on-write B+tree and `BranchBuffered` B-epsilon mutations, zero-copy forward/reverse cursors (`SeekGE`, `SeekLT`, `SetSuffixBounds`), `EstimateSpan` interior branch-divergence selectivity estimation, ping-pong bulk `Load`, `DeleteRange`, and `Tree.Drop` / `Tree.DropLenient` (backed by reusable paged `unitSet`).
 - **`pando`** (root `github.com/greatliontech/pando`; `+ github.com/greatliontech/hamt`): Embedded multi-tree `DB` (`Open`, `Create`, `OpenOrCreate`, `Options.Memory`, `Options.ReadOnly`, `Options.NoFullFsync`, opt-in `Options.CrossProcess`), zero-allocation read `View`, `Tx.Seq` + `DB.WaitCommit`, group-committed `Update` and parallel disjoint-scope `UpdateScoped` transactions (`Checkpoint`, `Tx.DropTree` / `Tx.DropTreeLenient`), maintenance (`SweepLeaked`, `CompactStep`, `DefragStep`, `Scrub`), and online `Snapshot.CloneTo`.
 
-## 2. Contracts & Issue Queues
+## 2. Contracts
 
 - **Authoritative specs:** `docs/specs/{overview,file-format,concurrency,reclamation,storage-strategies}.md` (bound in `.stipulator/`).
-- **Tracked deferrals:** `docs/issues/README.md`.
 
 ## 3. Toolchains, Exhaustive Testing, & Verification Commands
 
