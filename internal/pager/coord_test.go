@@ -1654,6 +1654,14 @@ type slotFaultVFS struct {
 	pwrites      int
 	failSyncAt   int
 	syncs        int
+	fakeSize     int64
+}
+
+func (f *slotFaultVFS) Size() (int64, error) {
+	if f.fakeSize > 0 {
+		return f.fakeSize, nil
+	}
+	return f.VFS.Size()
 }
 
 func (f *slotFaultVFS) Pwrite(b []byte, off int64) error {
@@ -1779,31 +1787,46 @@ func TestCrossProcessVerifiedSlotsWriteSyncAndWrittenBytes(t *testing.T) {
 			// External file truncation below HighWater while [0..8192) meta slots remain untouched
 			// (verifiedSlots HIT!) must still fail in SyncFromDiskForWrite via syncWriterFileSize,
 			// leaving an adopting peer's adoptedSynced/adoptedSlot/meta untouched!
-			if err := os.Truncate(path, 2*UnitSize); err != nil {
-				t.Fatal(err)
+			checkTruncatedSync := func() {
+				t.Helper()
+				hBSeqBefore := hB.Meta().Seq
+				hBSyncedBefore := hB.adoptedSynced
+				hBSlotBefore := hB.Coordinator().adoptedSlot
+				if err := hB.Coordinator().AcquireWriterDirect(context.Background(), nil); err != nil {
+					t.Fatal(err)
+				}
+				_, terrB := hB.SyncFromDiskForWrite(nil)
+				hB.Coordinator().ReleaseWriter()
+				if !errors.Is(terrB, node.ErrStructure) {
+					t.Fatalf("hB SyncFromDiskForWrite after external truncation = %v, want node.ErrStructure", terrB)
+				}
+				if hB.Meta().Seq != hBSeqBefore || hB.adoptedSynced != hBSyncedBefore || hB.Coordinator().adoptedSlot != hBSlotBefore {
+					t.Fatalf("failed SyncFromDiskForWrite mutated hB adoption state: seq=%d->%d synced=%v->%v slot=%d->%d",
+						hBSeqBefore, hB.Meta().Seq, hBSyncedBefore, hB.adoptedSynced, hBSlotBefore, hB.Coordinator().adoptedSlot)
+				}
+				if err := hA.Coordinator().AcquireWriterDirect(context.Background(), nil); err != nil {
+					t.Fatal(err)
+				}
+				_, terr := hA.SyncFromDiskForWrite(nil)
+				hA.Coordinator().ReleaseWriter()
+				if !errors.Is(terr, node.ErrStructure) {
+					t.Fatalf("SyncFromDiskForWrite after external truncation with warm verifiedSlots = %v, want node.ErrStructure", terr)
+				}
 			}
-			hBSeqBefore := hB.Meta().Seq
-			hBSyncedBefore := hB.adoptedSynced
-			hBSlotBefore := hB.Coordinator().adoptedSlot
-			if err := hB.Coordinator().AcquireWriterDirect(context.Background(), nil); err != nil {
-				t.Fatal(err)
-			}
-			_, terrB := hB.SyncFromDiskForWrite(nil)
-			hB.Coordinator().ReleaseWriter()
-			if !errors.Is(terrB, node.ErrStructure) {
-				t.Fatalf("hB SyncFromDiskForWrite after external truncation = %v, want node.ErrStructure", terrB)
-			}
-			if hB.Meta().Seq != hBSeqBefore || hB.adoptedSynced != hBSyncedBefore || hB.Coordinator().adoptedSlot != hBSlotBefore {
-				t.Fatalf("failed SyncFromDiskForWrite mutated hB adoption state: seq=%d->%d synced=%v->%v slot=%d->%d",
-					hBSeqBefore, hB.Meta().Seq, hBSyncedBefore, hB.adoptedSynced, hBSlotBefore, hB.Coordinator().adoptedSlot)
-			}
-			if err := hA.Coordinator().AcquireWriterDirect(context.Background(), nil); err != nil {
-				t.Fatal(err)
-			}
-			_, terr := hA.SyncFromDiskForWrite(nil)
-			hA.Coordinator().ReleaseWriter()
-			if !errors.Is(terr, node.ErrStructure) {
-				t.Fatalf("SyncFromDiskForWrite after external truncation with warm verifiedSlots = %v, want node.ErrStructure", terr)
+
+			origFA, origFB := hA.f, hB.f
+			hA.f = &slotFaultVFS{VFS: origFA, fakeSize: 2 * UnitSize}
+			hB.f = &slotFaultVFS{VFS: origFB, fakeSize: 2 * UnitSize}
+			checkTruncatedSync()
+			hA.f, hB.f = origFA, origFB
+
+			// Windows kernel (ERROR_USER_MAPPED_FILE) forbids shrinking EndOfFile on a file
+			// while MapViewOfFile3 sections are open; exercise live os.Truncate on POSIX.
+			if runtime.GOOS != "windows" {
+				if err := os.Truncate(path, 2*UnitSize); err != nil {
+					t.Fatal(err)
+				}
+				checkTruncatedSync()
 			}
 
 			// External dual-slot bitrot with warm verifiedSlots must miss cache and fail with ErrDigest!
