@@ -264,6 +264,13 @@ func (t *Tree) RelocateCircuitSlice(wins []node.UnitRange, budget, visitBudget i
 		slices.SortFunc(wins, byLo)
 	}
 	rw := &t.relo
+	t.dropSet.reset()
+	t.dropRetired = &t.dropSet
+	defer func() {
+		t.dropSet.reset()
+		t.dropRetired = nil
+		rw.seen.reset()
+	}()
 	rw.init(t, wins, budget, visitBudget, resume, canAlloc, esc)
 	nid, changed, err := rw.node(t.root, 0, t.rootMaxEpoch)
 	if changed || rw.moved > 0 || rw.mutated {
@@ -281,6 +288,9 @@ func (t *Tree) RelocateCircuitSlice(wins []node.UnitRange, budget, visitBudget i
 	}
 	if err == errMaintSpace {
 		err = nil // clean early stop: everything moved so far is intact
+	}
+	if err == nil {
+		err = t.checkTC()
 	}
 	moved, visited, stopPath, stopped := rw.moved, rw.visited, rw.stopPath, rw.stopped
 	rw.clearRefs()
@@ -304,12 +314,13 @@ type relocItem struct {
 type reloWalk struct {
 	t    *Tree
 	wins []node.UnitRange // disjoint targets, sorted at entry: pages inside relocate out
-	// items/seen/remap/kids are walk-scoped scratch reused across nodes
-	// and across RelocateCircuitSlice calls on the same Tree.
+	// items/seen/remap/kids/sideIDs are walk-scoped scratch reused across
+	// nodes and across RelocateCircuitSlice calls on the same Tree.
 	items        []relocItem
-	seen         map[node.UnitID]struct{}
+	seen         unitSet
 	remap        map[node.UnitID]node.UnitID
 	kids         [][]node.UnitID
+	sideIDs      [][]node.UnitID
 	curOrigEpoch uint8
 	refErr       error
 	refVerbatim  bool
@@ -346,6 +357,7 @@ type reloWalk struct {
 func (rw *reloWalk) init(t *Tree, wins []node.UnitRange, budget, visitBudget int, resume []int, canAlloc func(n, reserveFrames, frameUnits int) bool, esc *RelocEscalation) {
 	rw.t = t
 	rw.wins = wins
+	rw.seen.reset()
 	rw.refErr = nil
 	rw.visitBudget = visitBudget
 	rw.visited = 0
@@ -375,11 +387,15 @@ func (rw *reloWalk) clearRefs() {
 
 func (rw *reloWalk) releasePages() {
 	rw.clearRefs()
+	rw.seen.reset()
 	rw.t = nil
 	rw.items = rw.items[:0]
 	rw.path = rw.path[:0]
 	for i := range rw.kids {
 		rw.kids[i] = rw.kids[i][:0]
+	}
+	for i := range rw.sideIDs {
+		rw.sideIDs[i] = rw.sideIDs[i][:0]
 	}
 }
 
@@ -503,6 +519,10 @@ func (rw *reloWalk) node(id node.UnitID, depth int, parentEpoch uint8) (node.Uni
 	if err != nil {
 		return 0, false, err
 	}
+	if t.anyRetired(id, t.runUnits) || rw.seen.any(id, t.runUnits) {
+		return 0, false, fmt.Errorf("%w: relocation visited duplicate or overlapping node %d", ErrCorrupt, id)
+	}
+	rw.seen.set(id, t.runUnits)
 	origW := origEpoch == 2
 	// Read as a reader: every page this walk relocates or retires by a
 	// name read here is repointed through this page's shadow, which
@@ -517,27 +537,40 @@ func (rw *reloWalk) node(id node.UnitID, depth int, parentEpoch uint8) (node.Uni
 	if err := t.checkNodeFrameRefs(id, 0, b, isLeaf, origEpoch); err != nil {
 		return 0, false, err
 	}
-	if !isLeaf && t.bb != nil && origEpoch < 2 {
+	var sidePages []node.UnitID
+	deepest := -1
+	if !isLeaf && t.bb != nil {
 		head, has, serr := t.bb.Sidecar(&t.cfg, b)
 		if serr != nil {
 			return 0, false, t.verdict(id, serr)
 		}
 		if has {
-			pages, cerr := t.chain(id, head)
+			pages, cerr := t.chainEpoch(id, head, origEpoch)
 			if cerr != nil {
 				return 0, false, cerr
 			}
+			for len(rw.sideIDs) <= depth {
+				rw.sideIDs = append(rw.sideIDs, nil)
+			}
+			sids := rw.sideIDs[depth][:0]
 			curEp := origEpoch
-			for _, p := range pages {
-				hopEp := t.w.MaxAllocEpoch(p.ID, t.runUnits)
-				hopW := t.w.Writable(p.ID, t.runUnits) != nil
-				if hopEp > curEp || (hopEp == 2 && !hopW) {
-					return 0, false, t.verdict(p.ID, errCommittedRefsWritable)
+			for i, p := range pages {
+				hopEp, herr := t.stepFrameEpoch(p.ID, curEp)
+				if herr != nil {
+					return 0, false, herr
 				}
-				if !hopW {
-					curEp = hopEp
+				curEp = hopEp
+				if t.anyRetired(p.ID, t.runUnits) || rw.seen.any(p.ID, t.runUnits) {
+					return 0, false, fmt.Errorf("%w: relocation visited duplicate or overlapping sidecar %d", ErrCorrupt, p.ID)
+				}
+				rw.seen.set(p.ID, t.runUnits)
+				sids = append(sids, p.ID)
+				if node.Overlaps(rw.wins, p.ID, p.ID+node.UnitID(t.runUnits)) {
+					deepest = i
 				}
 			}
+			rw.sideIDs[depth] = sids
+			sidePages = sids
 		}
 	}
 	// The page itself first: shadowing allocates below the bound (the
@@ -593,98 +626,71 @@ func (rw *reloWalk) node(id node.UnitID, depth int, parentEpoch uint8) (node.Uni
 	// branch writable for the id field rewrite). A prefix stop at any
 	// point leaves a consistent chain: every written link names a live
 	// page.
-	if t.bb != nil {
-		head, has, err := t.bb.Sidecar(&t.cfg, wbuf)
-		if err != nil {
-			return nid, nid != id, t.verdict(nid, err)
+	if !onSeekInterior && deepest >= 0 {
+		branchCurEpoch := origEpoch
+		if writable || origW {
+			branchCurEpoch = 2
 		}
-		if has && !onSeekInterior {
-			// Read as a reader, like the node: a moved chain page's
-			// link is rewritten in its predecessor's shadow or the
-			// branch's, each judged at the copy, head-first — every
-			// link a move acts on is judged before the next page is
-			// touched, and a mismatch rolls the batch back.
-			pages, err := t.chain(nid, head)
-			if err != nil {
+		if !writable {
+			if _, err := t.adoptChain(nid, sidePages[0], nil, branchCurEpoch); err != nil {
 				return nid, nid != id, err
 			}
-			branchCurEpoch := origEpoch
-			if writable || origW {
-				branchCurEpoch = 2
+		}
+		var prev []byte // the moved predecessor's shadow (nil = the branch holds the link)
+		for i := 0; i <= deepest; i++ {
+			sid := sidePages[i]
+			if b := t.w.Writable(sid, t.runUnits); b != nil {
+				// Already this batch's page: nothing to move; it
+				// can hold its successor's link.
+				prev = b
+				continue
 			}
-			curEp := branchCurEpoch
-			deepest := -1
-			for i, p := range pages {
-				hopEp := t.w.MaxAllocEpoch(p.ID, t.runUnits)
-				hopW := t.w.Writable(p.ID, t.runUnits) != nil
-				if hopEp > curEp || (hopEp == 2 && !hopW) {
-					return nid, nid != id, t.verdict(p.ID, errCommittedRefsWritable)
-				}
-				if !hopW {
-					curEp = hopEp
-				}
-				// Whole-run membership, as for node frames above.
-				if node.Overlaps(rw.wins, p.ID, p.ID+node.UnitID(t.runUnits)) {
-					deepest = i
-				}
+			// TWO placements may happen per moved page — the
+			// branch's collateral shadow (licensed inside
+			// shadowNode, first page only) and the chain page's own
+			// shadow, licensed separately just before it: an
+			// unproven second allocation would either fall through
+			// to frontier growth (an at-or-above-boundary
+			// placement) or eat a page the ancestor reservation
+			// promised to an unwind repoint.
+			if !rw.budgetOK(t.runUnits) {
+				rw.recordPause()
+				break
 			}
-			if deepest >= 0 {
-				if _, err := t.adoptChain(nid, head, nil, branchCurEpoch); err != nil {
-					return nid, nid != id, err
-				}
+			var serr error
+			nid, wbuf, writable, serr = rw.shadowNode(nid, wbuf, writable, origEpoch)
+			if serr != nil {
+				return nid, nid != id, serr
 			}
-			var prev []byte // the moved predecessor's shadow (nil = the branch holds the link)
-			for i := 0; deepest >= 0 && i <= deepest; i++ {
-				if b := t.w.Writable(pages[i].ID, t.runUnits); b != nil {
-					// Already this batch's page: nothing to move; it
-					// can hold its successor's link.
-					prev = b
-					continue
-				}
-				// TWO placements may happen per moved page — the
-				// branch's collateral shadow (licensed inside
-				// shadowNode, first page only) and the chain page's own
-				// shadow, licensed separately just before it: an
-				// unproven second allocation would either fall through
-				// to frontier growth (an at-or-above-boundary
-				// placement) or eat a page the ancestor reservation
-				// promised to an unwind repoint.
-				if !rw.budgetOK(t.runUnits) {
-					rw.recordPause()
-					break
-				}
-				var serr error
-				nid, wbuf, writable, serr = rw.shadowNode(nid, wbuf, writable, origEpoch)
-				if serr != nil {
-					return nid, nid != id, serr
-				}
-				if !rw.canAlloc(t.runUnits, rw.reserve, t.runUnits) {
-					rw.stopped = true
-					rw.recordPause()
-					break
-				}
-				sid2, sb2, err := t.w.Shadow(pages[i].ID, t.runUnits)
-				if err != nil {
-					return nid, nid != id, corruptRead(err)
-				}
-				if err := t.validateSidecar(sb2); err != nil {
-					return nid, nid != id, t.verdict(pages[i].ID, err)
-				}
-				t.countUnits(t.runUnits, kindSidecar)
-				t.retireNode(pages[i].ID)
-				rw.mutated = true
-				if prev == nil {
-					if ok, err := t.bb.RelinkSidecar(&t.cfg, wbuf, sid2); err != nil {
-						return nid, nid != id, t.verdict(nid, err)
-					} else if !ok {
-						return nid, nid != id, fmt.Errorf("%w: relink of chain head on an unlinked page", ErrCorrupt)
-					}
-				} else if !node.SetSidecarNext(prev, sid2) {
-					return nid, nid != id, fmt.Errorf("%w: chain link rewrite on a non-sidecar page", ErrCorrupt)
-				}
-				prev = sb2
-				rw.charge(rw.t.runUnits) // whole-run charge (REQ-maint-compact)
+			if !rw.canAlloc(t.runUnits, rw.reserve, t.runUnits) {
+				rw.stopped = true
+				rw.recordPause()
+				break
 			}
+			sid2, sb2, err := t.w.Shadow(sid, t.runUnits)
+			if err != nil {
+				return nid, nid != id, corruptRead(err)
+			}
+			if err := t.validateSidecar(sb2); err != nil {
+				return nid, nid != id, t.verdict(sid, err)
+			}
+			t.countUnits(t.runUnits, kindSidecar)
+			t.retireNode(sid)
+			if err := t.checkTC(); err != nil {
+				return nid, nid != id, err
+			}
+			rw.mutated = true
+			if prev == nil {
+				if ok, err := t.bb.RelinkSidecar(&t.cfg, wbuf, sid2); err != nil {
+					return nid, nid != id, t.verdict(nid, err)
+				} else if !ok {
+					return nid, nid != id, fmt.Errorf("%w: relink of chain head on an unlinked page", ErrCorrupt)
+				}
+			} else if !node.SetSidecarNext(prev, sid2) {
+				return nid, nid != id, fmt.Errorf("%w: chain link rewrite on a non-sidecar page", ErrCorrupt)
+			}
+			prev = sb2
+			rw.charge(rw.t.runUnits) // whole-run charge (REQ-maint-compact)
 		}
 	}
 	// Separator key extents above the bound.
@@ -796,16 +802,22 @@ func (rw *reloWalk) collect(page node.UnitID, content uint64) {
 		rw.refVerbatim = true
 		return
 	}
+	if !rw.t.r.Readable(page, units) {
+		rw.refErr = fmt.Errorf("%w: extent %d: a run of %d bytes is not readable", ErrCorrupt, page, content)
+		return
+	}
+	if rw.t.anyRetired(page, units) || rw.seen.any(page, units) {
+		rw.refErr = fmt.Errorf("%w: extent %d overlaps already visited or retired units", ErrCorrupt, page)
+		return
+	}
+	rw.seen.set(page, units)
 	rem := clampUnitSetRem(page, units)
 	end := page + node.UnitID(rem)
 	if rem > 0 && page+node.UnitID(rem-1) == ^node.UnitID(0) {
 		end = ^node.UnitID(0)
 	}
 	if node.Overlaps(rw.wins, page, end) {
-		if _, ok := rw.seen[page]; !ok {
-			rw.seen[page] = struct{}{}
-			rw.items = append(rw.items, relocItem{page, content})
-		}
+		rw.items = append(rw.items, relocItem{page, content})
 	}
 }
 
@@ -846,15 +858,9 @@ func (t *Tree) bset(buf []byte, i int, id node.UnitID) {
 func (rw *reloWalk) remapExtents(nid node.UnitID, wbuf []byte, writable, isLeaf bool, origEpoch uint8) (node.UnitID, []byte, bool, error) {
 	t := rw.t
 	// Collect the refs first: the remap pass must not allocate while
-	// walking page bytes (writeExtent may recycle buffers). The
-	// collection reuses walk-scoped scratch (items/seen), cleared per
-	// node — fresh maps per node dominated allocation. SOUND ONLY
-	// because this function completes before rw.node recurses.
-	if rw.seen == nil {
-		rw.seen = map[node.UnitID]struct{}{}
-	} else {
-		clear(rw.seen)
-	}
+	// walking page bytes (writeExtent may recycle buffers). rw.items is
+	// reset per node while rw.seen tracks pairwise-disjoint unit visits
+	// across the entire RelocateCircuitSlice walk.
 	rw.items = rw.items[:0]
 	rw.curOrigEpoch = origEpoch
 	rw.refErr = nil
@@ -882,7 +888,7 @@ func (rw *reloWalk) remapExtents(nid node.UnitID, wbuf []byte, writable, isLeaf 
 	if err != nil {
 		return nid, wbuf, writable, t.verdict(nid, err)
 	}
-	if len(rw.items) == 0 {
+	if len(rw.items) == 0 || rw.stopped {
 		return nid, wbuf, writable, nil
 	}
 	// Shadow BEFORE copying: a copied run whose ref rewrite then

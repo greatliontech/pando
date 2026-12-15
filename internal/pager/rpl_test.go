@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/zeebo/xxh3"
@@ -1597,4 +1598,281 @@ func sumListedNow(p *Pager) uint64 {
 	var n uint64
 	p.walkListed(p.cursorSeg, p.cursorEnt, func(e rplEntry) { n += uint64(e.count) })
 	return n
+}
+
+func TestPrepareCommitPeelAndReleaseReportEpoch2UnderSavepoint(t *testing.T) {
+	v := newMemVFS()
+	p, err := openOrCreate("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: v, Checksums: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+
+	keep, keepBuf := p.AllocRun(1)
+	keepBuf[0] = 0x01
+	var lowSeeds []node.UnitID
+	for i := 0; i < 4; i++ {
+		id, b := p.AllocRun(1)
+		b[0] = 0x01
+		lowSeeds = append(lowSeeds, id)
+	}
+	if err := p.Commit(keep); err != nil {
+		t.Fatal(err)
+	}
+	p.Snapshot()
+
+	// Retire lowSeeds so subsequent RPL segment storage peels low unit IDs instead of growing highWater.
+	p.Retire(lowSeeds...)
+	if err := p.Commit(keep); err != nil {
+		t.Fatal(err)
+	}
+	p.Snapshot()
+
+	// Allocate tailUnits at the top of the file in commit 3, then retire them in commit 4
+	// (whose RPL segment peels from lowSeeds, leaving tailUnits covering the top of committedHW).
+	var tailUnits []node.UnitID
+	for i := 0; i < 24; i++ {
+		id, b := p.AllocRun(1)
+		b[0] = 0x01
+		tailUnits = append(tailUnits, id)
+	}
+	if err := p.Commit(keep); err != nil {
+		t.Fatal(err)
+	}
+	p.Snapshot()
+
+	p.Retire(tailUnits...)
+	if err := p.Commit(keep); err != nil {
+		t.Fatal(err)
+	}
+	p.Snapshot()
+	committedHW := node.UnitID(p.Meta().HighWater)
+
+	// Open a batch with an active savepoint (savedAllocLen > 0, frozen == committedHW):
+	// c0ID reuses one low unit from lowSeeds, then preSP captures the pre-prepareCommit state.
+	c0ID, c0Buf := p.AllocRun(1)
+	c0Buf[0] = 0x01
+	reusedBeforePrepare := p.ReusedUnits()
+	var preSP Savepoint
+	p.SaveInto(&preSP)
+	if got := p.MaxAllocEpoch(c0ID, 1); got != 1 {
+		t.Fatalf("expected c0ID=%d frozen at epoch 1, got %d", c0ID, got)
+	}
+
+	// Pull all remaining listed entries into freePool so ArmRelease sees the contiguous tail.
+	for p.pullOne() == pulled {
+	}
+	p.Retire(keep)
+	p.ArmRelease()
+	p.prepareCommit()
+
+	if p.ReusedUnits() != reusedBeforePrepare {
+		t.Fatalf("prepareCommit segment peel changed ReusedUnits from %d to %d", reusedBeforePrepare, p.ReusedUnits())
+	}
+	peeledTail := node.UnitID(p.pendingRPL.tail)
+	if peeledTail == 0 || peeledTail >= p.frozen {
+		t.Fatalf("expected peeled RPL tail below frozen=%d, got %d", p.frozen, peeledTail)
+	}
+	if got := p.MaxAllocEpoch(peeledTail, 1); got != 2 {
+		t.Fatalf("peeled RPL segment %d MaxAllocEpoch = %d under active savepoint, want 2", peeledTail, got)
+	}
+	if bad, ok := p.FirstAllocEpochAbove([]node.UnitID{c0ID, peeledTail}, 1, 1); !ok || bad != peeledTail {
+		t.Fatalf("FirstAllocEpochAbove([c0, peeled=%d], max=1) = (%d, %v), want (%d, true)", peeledTail, bad, ok, peeledTail)
+	}
+
+	cHW := p.committedReadableHW()
+	if cHW >= committedHW {
+		t.Fatalf("expected prepareCommit doRelease to lower committedReadableHW below %d, got %d", committedHW, cHW)
+	}
+	releasedID := cHW
+
+	checkReleasedInvariants := func(label string, target node.UnitID) {
+		t.Helper()
+		if got := p.MaxAllocEpoch(target, 1); got != 2 {
+			t.Fatalf("%s: released unit %d MaxAllocEpoch = %d, want 2", label, target, got)
+		}
+		if bad, ok := p.FirstAllocEpochAbove([]node.UnitID{c0ID, target}, 1, 1); !ok || bad != target {
+			t.Fatalf("%s: FirstAllocEpochAbove([c0, released=%d], max=1) = (%d, %v), want (%d, true)", label, target, bad, ok, target)
+		}
+		if bad, ok := p.FirstAllocEpochAbove([]node.UnitID{peeledTail, target}, 1, 1); !ok || bad != peeledTail {
+			t.Fatalf("%s: FirstAllocEpochAbove([peeled=%d, released=%d], max=1) = (%d, %v), want (%d, true)", label, peeledTail, target, bad, ok, peeledTail)
+		}
+		if p.Readable(target, 1) || p.Run(target, 1) != nil || p.rawRun(target, 1) != nil {
+			t.Fatalf("%s: expected released unit %d to be unreadable", label, target)
+		}
+		if _, ferr := p.Frame(target, 1); !errors.Is(ferr, node.ErrCorrupt) {
+			t.Fatalf("%s: Frame(released=%d) err = %v, want node.ErrCorrupt", label, target, ferr)
+		}
+		if _, _, terr := p.FrameTrackVerified(target, 1); !errors.Is(terr, node.ErrCorrupt) {
+			t.Fatalf("%s: FrameTrackVerified(released=%d) err = %v, want node.ErrCorrupt", label, target, terr)
+		}
+		if _, jerr := p.ReadJudged(nil, target, 1); !errors.Is(jerr, node.ErrCorrupt) {
+			t.Fatalf("%s: ReadJudged(released=%d) err = %v, want node.ErrCorrupt", label, target, jerr)
+		}
+		var fakeHB [UnitSize]byte
+		if _, eerr := p.ExtentBody(target, fakeHB[:], 16); !errors.Is(eerr, node.ErrCorrupt) {
+			t.Fatalf("%s: ExtentBody(released=%d) err = %v, want node.ErrCorrupt", label, target, eerr)
+		}
+		if _, ejerr := p.ExtentBodyJudged(nil, target, fakeHB[:], 16); !errors.Is(ejerr, node.ErrCorrupt) {
+			t.Fatalf("%s: ExtentBodyJudged(released=%d) err = %v, want node.ErrCorrupt", label, target, ejerr)
+		}
+		if _, _, serr := p.Shadow(target, 1); !errors.Is(serr, node.ErrCorrupt) {
+			t.Fatalf("%s: Shadow(released=%d) err = %v, want node.ErrCorrupt", label, target, serr)
+		}
+		// Zero-dirty Shard created after release must also report Epoch 2 and unreadable on released units.
+		sh := p.NewShard()
+		if sh.committedHW != cHW {
+			t.Fatalf("%s: Shard.committedHW = %d, want %d", label, sh.committedHW, cHW)
+		}
+		if got := sh.MaxAllocEpoch(target, 1); got != 2 {
+			t.Fatalf("%s: Shard.MaxAllocEpoch(released=%d) = %d, want 2", label, target, got)
+		}
+		if bad, ok := sh.FirstAllocEpochAbove([]node.UnitID{target}, 1, 1); !ok || bad != target {
+			t.Fatalf("%s: Shard.FirstAllocEpochAbove(released=%d) = (%d, %v), want (%d, true)", label, target, bad, ok, target)
+		}
+		if sh.Readable(target, 1) || sh.Run(target, 1) != nil {
+			t.Fatalf("%s: Shard left released unit %d readable", label, target)
+		}
+		if _, sferr := sh.Frame(target, 1); !errors.Is(sferr, node.ErrCorrupt) {
+			t.Fatalf("%s: Shard.Frame(released=%d) = %v, want node.ErrCorrupt", label, target, sferr)
+		}
+	}
+
+	checkReleasedInvariants("post-prepare", releasedID)
+
+	// Simulate post-doRelease frontier growth (e.g. composeRPL allocFresh or rolled-back shard allocations
+	// raising p.highWater above stagedShrink/UnitSize while non-dirty excised units remain in [cHW, committedHW)):
+	// stagedShrink MUST still clamp committedReadableHW() to cHW!
+	savedHW := p.highWater
+	p.highWater = committedHW + 2
+	if got := p.committedReadableHW(); got != cHW {
+		p.highWater = savedHW
+		t.Fatalf("stagedShrink failed to clamp committedReadableHW when highWater grew: got %d, want %d", got, cHW)
+	}
+	checkReleasedInvariants("stagedShrink-clamp", committedHW-1)
+	p.highWater = savedHW
+
+	if got := p.MaxAllocEpoch(committedHW+10, 1); got != 0 {
+		t.Fatalf("out-of-bounds MaxAllocEpoch(%d) = %d, want 0", committedHW+10, got)
+	}
+	if bad, ok := p.FirstAllocEpochAbove([]node.UnitID{committedHW + 10}, 1, 1); ok {
+		t.Fatalf("out-of-bounds FirstAllocEpochAbove(%d) = (%d, true), want (0, false)", committedHW+10, bad)
+	}
+
+	// Enforce terminal post-prepareCommit invariant: mutations and SaveInto must panic while hasPendingRPL is set.
+	mustPanicAfterPrepare := func(name string, fn func()) {
+		t.Helper()
+		defer func() {
+			r := recover()
+			if r == nil || !strings.Contains(fmt.Sprint(r), "after prepareCommit") {
+				t.Fatalf("%s: recover() = %v, want panic containing 'after prepareCommit'", name, r)
+			}
+		}()
+		fn()
+	}
+	mustPanicAfterPrepare("SaveInto", func() {
+		var sp2 Savepoint
+		p.SaveInto(&sp2)
+	})
+	mustPanicAfterPrepare("AllocRun", func() { p.AllocRun(1) })
+	mustPanicAfterPrepare("AllocFrames", func() { p.AllocFrames(1, 1) })
+	mustPanicAfterPrepare("AllocWindowRun", func() { p.AllocWindowRun(1) })
+	mustPanicAfterPrepare("Shadow", func() { _, _, _ = p.Shadow(keep, 1) })
+	mustPanicAfterPrepare("Retire", func() { p.Retire(keep) })
+	mustPanicAfterPrepare("RetireRun", func() { p.RetireRun(keep, 1) })
+	mustPanicAfterPrepare("ArmRelease", func() { p.ArmRelease() })
+	mustPanicAfterPrepare("MaintDrainLog", func() { p.MaintDrainLog() })
+	mustPanicAfterPrepare("MarkLeak", func() { p.MarkLeak() })
+	mustPanicAfterPrepare("SettleLeak", func() { p.SettleLeak() })
+	mustPanicAfterPrepare("PoolDrainRegion", func() { p.PoolDrainRegion(metaUnits, committedHW) })
+	mustPanicAfterPrepare("MarkPacked", func() { p.MarkPacked(metaUnits, metaUnits+4) })
+	mustPanicAfterPrepare("MaintCanAlloc", func() { p.MaintCanAlloc(1, 0, 1) })
+	emptyShard := p.NewShard()
+	mustPanicAfterPrepare("Shard.AllocRun", func() { emptyShard.AllocRun(1) })
+	mustPanicAfterPrepare("Shard.AllocFrames", func() { emptyShard.AllocFrames(1, 1) })
+	mustPanicAfterPrepare("Shard.Shadow", func() { _, _, _ = emptyShard.Shadow(keep, 1) })
+	mustPanicAfterPrepare("Shard.Retire", func() { emptyShard.Retire(keep) })
+	mustPanicAfterPrepare("Shard.RetireRun", func() { emptyShard.RetireRun(keep, 1) })
+	mustPanicAfterPrepare("Shard.SaveInto", func() {
+		var ssp ShardSavepoint
+		emptyShard.SaveInto(&ssp)
+	})
+	mustPanicAfterPrepare("Fold", func() { p.Fold(emptyShard) })
+
+	// 1. RollbackTo(preSP) must unwind prepareCommit's segment peel, stagedShrink, and hasPendingRPL,
+	// keeping c0ID alive in the batch!
+	p.RollbackTo(preSP)
+	if p.hasPendingRPL || p.ReleaseOwed() || p.ReleaseOwedAtomic() {
+		t.Fatalf("RollbackTo failed to clear prepared state: pendingRPL=%v releaseOwed=%v", p.hasPendingRPL, p.ReleaseOwed())
+	}
+	if p.highWater != committedHW || p.MaxAllocEpoch(releasedID, 1) != 0 || !p.Readable(releasedID, 1) {
+		t.Fatalf("RollbackTo failed to restore released unit %d: hw=%d (want %d) epoch=%d readable=%v",
+			releasedID, p.highWater, committedHW, p.MaxAllocEpoch(releasedID, 1), p.Readable(releasedID, 1))
+	}
+	if got := p.MaxAllocEpoch(c0ID, 1); got != 2 || p.Writable(c0ID, 1) == nil {
+		t.Fatalf("RollbackTo(preSP) failed to unfreeze c0ID=%d back to Epoch 2: epoch=%d writable=%v",
+			c0ID, got, p.Writable(c0ID, 1) != nil)
+	}
+
+	// 2. Re-prepare and verify Abort unwinds everything back to clean committed state
+	// without leaving p.allocMu wedged after Shard panic recoveries.
+	for p.pullOne() == pulled {
+	}
+	p.Retire(keep)
+	p.ArmRelease()
+	p.prepareCommit()
+	if !p.hasPendingRPL || !p.ReleaseOwed() {
+		t.Fatalf("re-prepare did not arm pendingRPL/releaseOwed")
+	}
+	p.Abort()
+	if p.hasPendingRPL || p.ReleaseOwed() || p.highWater != committedHW || p.MaxAllocEpoch(releasedID, 1) != 0 || !p.Readable(releasedID, 1) {
+		t.Fatalf("Abort failed to unwind prepareCommit: pending=%v owed=%v hw=%d (want %d) epoch=%d readable=%v",
+			p.hasPendingRPL, p.ReleaseOwed(), p.highWater, committedHW, p.MaxAllocEpoch(releasedID, 1), p.Readable(releasedID, 1))
+	}
+	freshShard := p.NewShard()
+	shID, shBuf := freshShard.AllocRun(1)
+	shBuf[0] = 0x01
+	p.Fold(freshShard)
+	if p.Writable(shID, 1) == nil {
+		t.Fatalf("expected post-Abort Shard.AllocRun unit %d to be batch-writable", shID)
+	}
+	p.Abort()
+
+	// 3. If prepareCommit runs without ArmRelease (leaving free tail runs in freePool),
+	// ArmRelease panics, and a retried prepareCommit is a strict no-op (never running
+	// doRelease or recomposing pendingRPL over already-peeled segments).
+	for p.pullOne() == pulled {
+	}
+	p.Retire(keep)
+	p.prepareCommit()
+	if !p.hasPendingRPL || p.highWater != committedHW || p.stagedShrink != 0 {
+		t.Fatalf("unarmed prepareCommit unexpected state: pending=%v hw=%d (want %d) stagedShrink=%d",
+			p.hasPendingRPL, p.highWater, committedHW, p.stagedShrink)
+	}
+	mustPanicAfterPrepare("ArmRelease-unarmed", func() { p.ArmRelease() })
+	if p.releaseArmed {
+		t.Fatal("ArmRelease mutated releaseArmed before panicking")
+	}
+	hwBefore := p.highWater
+	shrinkBefore := p.stagedShrink
+	rplBefore := p.pendingRPL
+	allocsBefore := len(p.batchAllocs)
+	p.prepareCommit()
+	if p.highWater != hwBefore || p.stagedShrink != shrinkBefore ||
+		p.pendingRPL.head != rplBefore.head || p.pendingRPL.tail != rplBefore.tail ||
+		p.pendingRPL.headSkip != rplBefore.headSkip || len(p.batchAllocs) != allocsBefore {
+		t.Fatalf("second prepareCommit mutated prepared state: hw=%d/%d shrink=%d/%d tail=%d/%d allocs=%d/%d",
+			p.highWater, hwBefore, p.stagedShrink, shrinkBefore,
+			p.pendingRPL.tail, rplBefore.tail, len(p.batchAllocs), allocsBefore)
+	}
+	// Whitebox retry check: even if releaseArmed were true on a retried prepareCommit,
+	// p.hasPendingRPL short-circuits at the top of prepareCommit before doRelease.
+	p.releaseArmed = true
+	p.prepareCommit()
+	if p.highWater != hwBefore || p.stagedShrink != shrinkBefore ||
+		p.pendingRPL.tail != rplBefore.tail || len(p.batchAllocs) != allocsBefore {
+		t.Fatalf("retried prepareCommit ran doRelease over composed pendingRPL: hw=%d/%d shrink=%d/%d",
+			p.highWater, hwBefore, p.stagedShrink, shrinkBefore)
+	}
+	p.Abort()
 }

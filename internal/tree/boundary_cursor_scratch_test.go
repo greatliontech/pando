@@ -101,7 +101,7 @@ func TestCursorMidWindowPoisonSetRootResetBoundAndEncryptedWalkScrub(t *testing.
 			cDuringPoison := tr.Cursor()
 			delete(m.verifyErr, savedRoot)
 			delete(m.judgeErr, savedRoot)
-			tr.SetRoot(savedRoot, false)
+			tr.SetRoot(savedRoot, false, 0)
 			if tr.Poisoned() != nil || tr.Dirty() {
 				t.Fatalf("SetRoot did not clear poison/dirty: poisoned=%v dirty=%v", tr.Poisoned(), tr.Dirty())
 			}
@@ -281,7 +281,7 @@ func TestCursorMidWindowPoisonSetRootResetBoundAndEncryptedWalkScrub(t *testing.
 			t.Fatalf("expected Relocate to populate extHeadBuf/extBodyBuf and set encDirty: dirty=%v headCap=%d bodyCap=%d",
 				walkTr.encDirty, cap(walkTr.extHeadBuf), cap(walkTr.extBodyBuf))
 		}
-		walkTr.SetRoot(committedRoot, false)
+		walkTr.SetRoot(committedRoot, false, 0)
 		if dropErr := walkTr.Drop(); !errors.Is(dropErr, ErrCorrupt) {
 			t.Fatalf("Drop over mid-walk tampered leaf = %v, want ErrCorrupt", dropErr)
 		}
@@ -301,7 +301,7 @@ func TestCursorMidWindowPoisonSetRootResetBoundAndEncryptedWalkScrub(t *testing.
 			}
 		}
 
-		walkTr.SetRoot(committedRoot, false)
+		walkTr.SetRoot(committedRoot, false, 0)
 		walkTr.ReleasePages()
 		if walkTr.encDirty {
 			t.Fatal("ReleasePages did not clear encDirty")

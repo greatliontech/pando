@@ -303,6 +303,9 @@ func (t *Tree) writableChildEpoch(id node.UnitID, parentEpoch uint8) (nid node.U
 	}
 	t.countUnits(t.runUnits, kind)
 	t.retireNode(id)
+	if err := t.checkTC(); err != nil {
+		return 0, nil, false, 0, err
+	}
 	return nid, buf, isLeaf, ep, nil
 }
 
@@ -470,6 +473,8 @@ func (t *Tree) putPlain(key, val []byte) error {
 	} else if err != nil {
 		return err
 	}
+	ownTrack := t.beginLazyRetireTrack()
+	defer t.endLazyRetireTrack(ownTrack)
 	e, err := t.buildEntry(key, val)
 	if err != nil {
 		return err
@@ -524,7 +529,7 @@ func (t *Tree) putPlain(key, val []byte) error {
 	} else if deep || touchedCached {
 		t.wcValid = false
 	}
-	return nil
+	return t.checkTC()
 }
 
 // upsertLeaf is the post-descent half of a put: delete-first upsert,
@@ -1487,22 +1492,37 @@ func (t *Tree) del(key []byte) (bool, error) {
 func (t *Tree) finishDelPlain(path []level, leafBuf []byte, leafID node.UnitID, freed []node.ExtentRef) error {
 	t.dirty = true
 	t.rootMaxEpoch = 2
+	if node.Count(leafBuf) == 0 {
+		return t.retireFreedAndRemoveEmpty(path, leafID, freed)
+	}
+	t.retireFreed(freed)
+	return t.checkTC()
+}
+
+func (t *Tree) retireFreedAndRemoveEmpty(path []level, leafID node.UnitID, freed []node.ExtentRef) error {
+	ownDrop, err := t.promoteRetireTrack()
+	if ownDrop {
+		defer func() {
+			t.dropSet.reset()
+			t.dropRetired = nil
+		}()
+	}
+	if err != nil {
+		return err
+	}
 	t.retireFreed(freed)
 	if err := t.checkTC(); err != nil {
-		return err // a retirement parked a verdict
+		return err
 	}
-	if node.Count(leafBuf) == 0 {
-		if err := t.removeEmpty(path, leafID); err != nil {
-			return err
-		}
-	}
-	return nil
+	return t.removeEmpty(path, leafID)
 }
 
 func (t *Tree) delPlain(key []byte) (bool, error) {
 	if t.root == 0 {
 		return false, nil
 	}
+	ownTrack := t.beginLazyRetireTrack()
+	defer t.endLazyRetireTrack(ownTrack)
 	if t.w != nil && t.rootMaxEpoch >= 2 {
 		t.path = t.path[:0]
 		id := t.root
@@ -1646,7 +1666,20 @@ func (t *Tree) containsFrom(id node.UnitID, startDepth int, curEpoch uint8, key 
 // root resets the tree. The removed entries have already moved or been
 // retired; only discarded separators' key extents need retiring here.
 func (t *Tree) removeEmpty(path []level, emptyID node.UnitID) error {
+	ownDrop, err := t.promoteRetireTrack()
+	if ownDrop {
+		defer func() {
+			t.dropSet.reset()
+			t.dropRetired = nil
+		}()
+	}
+	if err != nil {
+		return err
+	}
 	t.retireNode(emptyID)
+	if err := t.checkTC(); err != nil {
+		return err
+	}
 	li := len(path) - 1
 	if li < 0 {
 		t.structGen++
@@ -1716,11 +1749,17 @@ func (t *Tree) removeEmpty(path []level, emptyID node.UnitID) error {
 		// its leaves shallower than their cousins, violating the
 		// uniform-depth invariant; the pass-through page is legal and
 		// costs one hop until a wider retirement removes it.
-		if _, _, _, err := t.collapseUnaryRoot(); err != nil {
+		unwrapped, rootBuf, rootIsLeaf, err := t.collapseUnaryRoot()
+		if err != nil {
 			return err
 		}
+		if unwrapped && t.root != 0 && (t.dropRetired != nil || (t.shadowLogActive && len(t.shadowLog) > 0)) {
+			if err := t.checkPromotedRootSurvivors(rootBuf, rootIsLeaf); err != nil {
+				return err
+			}
+		}
 	}
-	return nil
+	return t.checkTC()
 }
 
 // collapseUnaryRoot unwraps any chain of zero-separator, buffer-empty root
@@ -1735,7 +1774,7 @@ func (t *Tree) collapseUnaryRoot() (unwrapped bool, rootBuf []byte, rootIsLeaf b
 		if collapse > maxDepth {
 			return unwrapped, nil, false, fmt.Errorf("%w: unary root collapse exceeded depth %d", ErrCorrupt, maxDepth)
 		}
-		if t.dropRetired != nil && t.dropRetired.any(t.root, t.runUnits) {
+		if t.anyRetired(t.root, t.runUnits) {
 			return unwrapped, nil, false, fmt.Errorf("%w: promoted page %d already retired", ErrCorrupt, t.root)
 		}
 		for i := 0; i < collapse; i++ {
@@ -1804,7 +1843,7 @@ func (t *Tree) collapseUnaryRoot() (unwrapped bool, rootBuf []byte, rootIsLeaf b
 		}
 		if stop {
 			if unwrapped {
-				t.rootMaxEpoch = 2
+				t.rootMaxEpoch = curEpoch
 			}
 			return unwrapped, b, isLeaf, nil
 		}
@@ -1823,6 +1862,9 @@ func (t *Tree) collapseUnaryRoot() (unwrapped bool, rootBuf []byte, rootIsLeaf b
 		collapsed[collapse] = t.root
 		t.structGen++
 		t.retireNode(t.root)
+		if err := t.checkTC(); err != nil {
+			return unwrapped, nil, false, err
+		}
 		t.root = next
 		unwrapped = true
 	}

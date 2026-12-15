@@ -490,13 +490,43 @@ type batchEquivSpec struct {
 func runBatchEquivalence(t testFataller, dir string, specs []batchEquivSpec, withCheckpoint bool) {
 	t.Helper()
 	treeNames := []string{"a", "b", "c"}
+	treeCfgs := map[string]TreeConfig{
+		"a": {},
+		"b": {Leaf: LeafSegregated, Branch: BranchSegregated},
+		"c": {Leaf: LeafInterleaved, Branch: BranchBuffered, BufferFence: true, SidecarDepth: 1},
+	}
 	initFn := func(tx *Tx) error {
-		for _, n := range treeNames {
-			if _, err := tx.CreateTree(n, TreeConfig{}); err != nil {
+		donor, err := tx.CreateTree("donor", TreeConfig{})
+		if err != nil {
+			return err
+		}
+		for i := 0; i < 36; i++ {
+			if err := donor.Put(fmt.Appendf(nil, "donor/%03d", i), bytes.Repeat([]byte{'d'}, 180)); err != nil {
 				return err
 			}
 		}
-		return nil
+		for _, n := range treeNames {
+			tr, err := tx.CreateTree(n, treeCfgs[n])
+			if err != nil {
+				return err
+			}
+			// Seed multi-leaf initial state across plain, segregated, and buffered layouts.
+			for i := 0; i < 8; i++ {
+				if err := tr.Put(fmt.Appendf(nil, "k/%d", i), fmt.Appendf(nil, "init/%s/%d", n, i)); err != nil {
+					return err
+				}
+			}
+			for i := 0; i < 20; i++ {
+				if err := tr.Put(fmt.Appendf(nil, "seed/%03d", i), bytes.Repeat([]byte{byte('a' + i%26)}, 180)); err != nil {
+					return err
+				}
+			}
+		}
+		pin, err := tx.CreateTree("z_pin", TreeConfig{})
+		if err != nil {
+			return err
+		}
+		return pin.Put([]byte("tail"), []byte("1"))
 	}
 	dbBatch, err := Create(filepath.Join(dir, "batch.pando"), Options{Anchored: true, WriteWindows: WriteWindowsOff}, initFn)
 	if err != nil {
@@ -509,6 +539,19 @@ func runBatchEquivalence(t testFataller, dir string, specs []batchEquivSpec, wit
 		t.Fatal(err)
 	}
 	defer dbSerial.Close()
+
+	// Drop "donor" and Checkpoint on both stores so the RPL holds eligible retired runs
+	// for FIFO reuse across co-batched closures and savepoint rollbacks.
+	for _, d := range []*DB{dbBatch, dbSerial} {
+		if err := d.Update(context.Background(), func(tx *Tx) error {
+			return tx.DropTree("donor")
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := d.Checkpoint(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
 
 	scopeFor := func(sp batchEquivSpec) (bool, []string) {
 		switch sp.scopeKind {
@@ -606,8 +649,23 @@ func runBatchEquivalence(t testFataller, dir string, specs []batchEquivSpec, wit
 				if err := dtr.Put([]byte("dk"), fmt.Appendf(nil, "dv/%d", sp.idx)); err != nil {
 					return err
 				}
-				if sp.keyIdx%2 == 0 {
-					return tx.DropTree(dynName)
+				switch sp.keyIdx % 3 {
+				case 0:
+					if err := tx.DropTree(dynName); err != nil {
+						return err
+					}
+				case 1:
+					if rep, err := tx.DropTreeLenient(dynName); err != nil {
+						return err
+					} else if len(rep.Faults) != 0 {
+						return fmt.Errorf("unexpected lenient drop faults: %v", rep.Faults)
+					}
+				}
+				if sp.behavior == 2 {
+					return errAbort
+				}
+				if sp.behavior == 3 {
+					panic("dyn closure panic")
 				}
 				return nil
 			}
@@ -617,6 +675,26 @@ func runBatchEquivalence(t testFataller, dir string, specs []batchEquivSpec, wit
 			}
 			k := fmt.Appendf(nil, "k/%d", sp.keyIdx)
 			v := fmt.Appendf(nil, "v/%d", sp.idx)
+			// Exercise correlated Get hints and live write-tx Cursor reads under RPL reuse & savepoints.
+			for off := 0; off < 2; off++ {
+				if _, _, gerr := tr.Get(fmt.Appendf(nil, "k/%d", (sp.keyIdx+off)%8)); gerr != nil {
+					return gerr
+				}
+			}
+			cur := tr.Cursor()
+			if cur.SeekGE(k) {
+				if _, verr := cur.Value(); verr != nil {
+					return verr
+				}
+				if cur.Next() {
+					if _, verr := cur.Value(); verr != nil {
+						return verr
+					}
+				}
+			}
+			if cerr := cur.Err(); cerr != nil {
+				return cerr
+			}
 			putScoped := func() error {
 				if sp.scopeKind == 3 {
 					tb, err := tx.Tree("b")
@@ -688,6 +766,10 @@ func runBatchEquivalence(t testFataller, dir string, specs []batchEquivSpec, wit
 			case 6:
 				lo := fmt.Appendf(nil, "k/%d", min(sp.keyIdx, 3))
 				hi := fmt.Appendf(nil, "k/%d", max(sp.keyIdx, 5))
+				if sp.keyIdx%2 == 0 {
+					// Collapse multi-leaf seeded tree down to at most one leaf!
+					lo, hi = []byte("k/2"), []byte("z")
+				}
 				if sp.scopeKind == 3 {
 					tb, err := tx.Tree("b")
 					if err != nil {
@@ -844,6 +926,8 @@ func runBatchEquivalence(t testFataller, dir string, specs []batchEquivSpec, wit
 	if bState, sState := dump(dbBatch), dump(dbSerial); !maps.EqualFunc(bState, sState, maps.Equal) {
 		t.Fatalf("batch vs serial state diverged: batch=%v serial=%v", bState, sState)
 	}
+	assertScrubClean(t, dbBatch)
+	assertScrubClean(t, dbSerial)
 }
 
 // TestDBContractBoundaryTable pins PrefixEnd, Options & TreeConfig validation,
@@ -1431,7 +1515,7 @@ func FuzzDBCorruptPageAndSlotVerdicts(f *testing.F) {
 			if err != nil {
 				return err
 			}
-			switch mode % 4 {
+			switch mode % 6 {
 			case 0:
 				if err := tr.Put([]byte("fuzz\x00\x00\x00\x01"), []byte("val")); err != nil {
 					return err
@@ -1449,6 +1533,29 @@ func FuzzDBCorruptPageAndSlotVerdicts(f *testing.F) {
 					sent = true
 					return []byte("loaded\x00\x00\x00\x01"), []byte("v"), true, nil
 				})
+			case 3:
+				// Write-tx correlated Get probes + retained write-tx Cursor steps/Value() + collapse DeleteRange!
+				for i := 0; i < 2; i++ {
+					if _, _, gerr := tr.Get([]byte("k/00\x00\x00\x00\x01")); gerr != nil {
+						return gerr
+					}
+				}
+				c := tr.Cursor()
+				for step := 0; step < 8 && (step == 0 && c.First() || step > 0 && c.Next()); step++ {
+					if _, verr := c.Value(); verr != nil {
+						return verr
+					}
+				}
+				if cerr := c.Err(); cerr != nil {
+					return cerr
+				}
+				return tr.DeleteRange([]byte("k/01"), nil)
+			case 4:
+				// Unary collapse followed by Put on the surviving root!
+				if err := tr.DeleteRange([]byte("k/01"), nil); err != nil {
+					return err
+				}
+				return tr.Put([]byte("k/00\x00\x00\x00\x09"), []byte("after-collapse"))
 			default:
 				return tx.DropTree("t1")
 			}

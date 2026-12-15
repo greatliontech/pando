@@ -107,8 +107,10 @@ type Tree struct {
 	// A unit named twice — a reference rotted onto a run or
 	// frame already retired, which a judge cannot see on a store
 	// without checksums — is a verdict, never a second retirement.
-	dropRetired *unitSet
-	dropSeen    *unitSet
+	dropRetired     *unitSet
+	dropSeen        *unitSet
+	shadowLogActive bool
+	shadowLog       []node.UnitRange
 
 	// gen counts mutations in its low 63 bits and sets genPoisonBit when
 	// poisoned != nil; cursors capture gen &^ genPoisonBit at open and
@@ -313,6 +315,10 @@ type hintLevel struct {
 	epoch uint8
 }
 
+// ClearHint disarms the cached leaf descent hint and routing fence so the next
+// lookup descends from the root.
+func (t *Tree) ClearHint() { t.clearHint() }
+
 func (t *Tree) clearHint() {
 	t.hintID = 0
 	t.hintEpoch = 0
@@ -344,6 +350,8 @@ func (t *Tree) ResetReaderBound(cfg node.Config, leaf Leaf, branch Branch, bb Bu
 	}
 	t.poisoned, t.tcErr, t.dirty = nil, nil, false
 	t.hasRetireEpoch, t.hasReadEpoch = false, false
+	t.shadowLogActive = false
+	t.shadowLog = t.shadowLog[:0]
 	t.rootMaxEpoch = 0
 	t.wcValid, t.hintBounds = false, false
 	t.drainTop, t.enqPathTop = 0, 0
@@ -506,6 +514,8 @@ func (t *Tree) releaseWritePages() {
 	t.frameRefErr = nil
 	t.hasRetireEpoch = false
 	t.hasReadEpoch = false
+	t.shadowLogActive = false
+	t.shadowLog = t.shadowLog[:0]
 	t.rootSep[0] = node.Sep{}
 	t.relo.releasePages()
 	t.wcValid = false
@@ -624,19 +634,101 @@ func (t *Tree) retireNode(id node.UnitID) {
 	t.retireRun(id, t.runUnits)
 }
 
-// retireRun hands a run of n units at first to RetireRun. During a
-// drop or range deletion, a run sharing any previously retired unit is
-// refused whole as the structure's verdict (parked, or a lenient
+const shadowLogInlineCap = 16
+
+func (t *Tree) anyRetired(first node.UnitID, n int) bool {
+	if n <= 0 {
+		return false
+	}
+	if t.dropRetired != nil && t.dropRetired.any(first, n) {
+		return true
+	}
+	if t.shadowLogActive && len(t.shadowLog) > 0 {
+		rem := clampUnitSetRem(first, n)
+		last := first + node.UnitID(rem-1)
+		for _, r := range t.shadowLog {
+			if r.Lo < r.Hi && first <= r.Hi-1 && last >= r.Lo {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// retireRun hands a run of n units at first to RetireRun. During any
+// retiring walk or mutation, a run sharing any previously retired unit
+// is refused whole as the structure's verdict (parked, or a lenient
 // drop's skip, named by its head), none of it retired again.
 func (t *Tree) retireRun(first node.UnitID, n int) {
-	if t.dropRetired != nil {
-		if t.dropRetired.any(first, n) {
+	if n <= 0 {
+		return
+	}
+	if t.dropRetired != nil || t.shadowLogActive {
+		if t.anyRetired(first, n) {
 			t.refuseRun(first, 0, fmt.Errorf("%w: run %d named twice by the walk: a reference rotted onto units already retired", ErrCorrupt, first))
 			return
 		}
-		t.dropRetired.set(first, n)
+		if t.dropRetired != nil {
+			t.dropRetired.set(first, n)
+		} else {
+			rem := clampUnitSetRem(first, n)
+			last := first + node.UnitID(rem-1)
+			hi := last + 1
+			if last == ^node.UnitID(0) {
+				hi = ^node.UnitID(0)
+			}
+			t.shadowLog = append(t.shadowLog, node.UnitRange{Lo: first, Hi: hi})
+			if len(t.shadowLog) >= shadowLogInlineCap {
+				if _, err := t.promoteRetireTrack(); err != nil {
+					t.refuseRun(first, 0, err)
+					return
+				}
+			}
+		}
 	}
 	t.w.RetireRun(first, n)
+}
+
+func (t *Tree) beginLazyRetireTrack() (own bool) {
+	if t.dropRetired != nil || t.shadowLogActive {
+		return false
+	}
+	t.shadowLogActive = true
+	t.shadowLog = t.shadowLog[:0]
+	return true
+}
+
+func (t *Tree) endLazyRetireTrack(own bool) {
+	if !own {
+		return
+	}
+	t.shadowLogActive = false
+	t.shadowLog = t.shadowLog[:0]
+	if t.dropRetired == &t.dropSet {
+		t.dropSet.reset()
+		t.dropRetired = nil
+	}
+}
+
+func (t *Tree) promoteRetireTrack() (ownDrop bool, err error) {
+	if t.dropRetired != nil {
+		return false, nil
+	}
+	t.dropSet.reset()
+	t.dropRetired = &t.dropSet
+	for _, r := range t.shadowLog {
+		if r.Hi <= r.Lo {
+			continue
+		}
+		n := int(r.Hi - r.Lo)
+		if t.dropSet.any(r.Lo, n) {
+			t.shadowLog = t.shadowLog[:0]
+			return !t.shadowLogActive, fmt.Errorf("%w: run %d named twice by the walk: a reference rotted onto units already retired", ErrCorrupt, r.Lo)
+		}
+		t.dropSet.set(r.Lo, n)
+	}
+	t.shadowLog = t.shadowLog[:0]
+	return !t.shadowLogActive, nil
 }
 
 // unitSet tracks units during structural walks. Its paged bitmap
@@ -853,18 +945,52 @@ func (t *Tree) FrameUnits() int { return t.runUnits }
 // Dirty reports whether this transaction changed the tree's root.
 func (t *Tree) Dirty() bool { return t.dirty }
 
+// RootMaxEpoch returns the maximum batch allocation epoch permitted at t's
+// current root without copy-on-write shadowing (`0` committed, `1` savepoint
+// frozen, `2` active closure).
+func (t *Tree) RootMaxEpoch() uint8 { return t.rootMaxEpoch }
+
+// FreezeRootEpoch invalidates write/descent caches across a savepoint boundary
+// and clamps a dirty root's permitted batch allocation epoch to its writer's
+// current allocation epoch when SaveInto freezes prior batch allocations from
+// Epoch 2 to Epoch 1.
+func (t *Tree) FreezeRootEpoch() {
+	if t.w == nil {
+		return
+	}
+	t.wcValid = false
+	clear(t.wcPath[:cap(t.wcPath)])
+	t.wcPath = t.wcPath[:0]
+	t.clearHint()
+	if t.dirty && t.root != 0 && t.rootMaxEpoch > 1 && t.w.Writable(t.root, t.runUnits) == nil {
+		t.rootMaxEpoch = min(t.rootMaxEpoch, t.w.MaxAllocEpoch(t.root, t.runUnits))
+	}
+}
+
 // SetRoot rewinds the tree to an earlier root — the savepoint-rollback
-// path; the caller owns the validity of the target. Rewinding discards
-// whatever poisoned the state, so the tree is usable again.
-func (t *Tree) SetRoot(root node.UnitID, dirty bool) {
+// path; the caller owns the validity of the target and passes the
+// saved maximum permitted batch allocation epoch (`maxEpoch`). Non-writable
+// dirty roots are clamped to at most Epoch 1 (and never above their actual
+// allocation epoch on t.w), while an unfrozen batch-writable dirty root
+// retains up to Epoch 2. Rewinding discards whatever poisoned the state,
+// so the tree is usable again.
+func (t *Tree) SetRoot(root node.UnitID, dirty bool, maxEpoch uint8) {
 	t.root, t.dirty = root, dirty
-	if dirty || root == 0 {
+	if root == 0 {
 		t.rootMaxEpoch = 2
-	} else {
+	} else if !dirty {
 		t.rootMaxEpoch = 0
+	} else {
+		ep := min(maxEpoch, uint8(2))
+		if t.w != nil && t.w.Writable(root, t.runUnits) == nil {
+			ep = min(ep, min(uint8(1), t.w.MaxAllocEpoch(root, t.runUnits)))
+		}
+		t.rootMaxEpoch = ep
 	}
 	t.poisoned = nil
 	t.hasRetireEpoch, t.hasReadEpoch = false, false
+	t.shadowLogActive = false
+	t.shadowLog = t.shadowLog[:0]
 	t.gen = (t.gen &^ genPoisonBit) + 1 // outstanding cursors stand on discarded state
 	t.wcValid = false
 	t.clearHint()
@@ -1427,10 +1553,28 @@ func (t *Tree) loadHintFence() {
 // falls through to a full descent so real corruption surfaces properly.
 func (t *Tree) hintProbe(key []byte) (val []byte, ve node.ExtentRef, hasVE, ok, absent bool) {
 	if t.w != nil {
-		if _, err := t.stepFrameEpoch(t.hintID, t.hintEpoch); err != nil {
-			t.hintMiss++
+		curEp := t.rootMaxEpoch
+		for d := 0; d < int(t.hintDepth); d++ {
+			var hl *hintLevel
+			if d < len(t.hintStack) {
+				hl = &t.hintStack[d]
+			} else {
+				hl = &t.hintExtra[d-len(t.hintStack)]
+			}
+			ep, err := t.stepFrameEpoch(hl.id, min(curEp, hl.epoch))
+			if err != nil {
+				t.clearHint()
+				return nil, node.ExtentRef{}, false, false, false
+			}
+			hl.epoch = ep
+			curEp = ep
+		}
+		leafEp, err := t.stepFrameEpoch(t.hintID, min(curEp, t.hintEpoch))
+		if err != nil {
+			t.clearHint()
 			return nil, node.ExtentRef{}, false, false, false
 		}
+		t.hintEpoch = leafEp
 	}
 	if !t.hintBounds && t.hintFenceState == hintFencePending {
 		t.loadHintFence()

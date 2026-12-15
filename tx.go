@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/greatliontech/pando/internal/node"
+	"github.com/greatliontech/pando/internal/pager"
 	"github.com/greatliontech/pando/internal/tree"
 )
 
@@ -35,7 +36,7 @@ type Tx struct {
 	db        *DB
 	r         tree.PageReader
 	w         tree.PageWriter // nil in views
-	regW      tree.PageWriter // writer passed to lazy registry init (nil in views and worker shards)
+	regR      tree.PageReader // reader passed to lazy registry init (sh.CommittedReader() in worker shards)
 	regRoot   node.UnitID     // the registry root this transaction started from
 	seq       uint64          // the commit sequence it started from (catalog key)
 	regReady  bool
@@ -71,10 +72,11 @@ type Tx struct {
 	folded              []catNamedEntry
 	catBatch            []catNamedEntry
 
-	snapNames []string
-	snapRoots []node.UnitID
-	snapDirty []bool
-	snapRecs  []tree.RegRecord
+	snapNames  []string
+	snapRoots  []node.UnitID
+	snapDirty  []bool
+	snapEpochs []uint8
+	snapRecs   []tree.RegRecord
 }
 
 func (tx *Tx) keyBytes(name string) []byte {
@@ -113,8 +115,15 @@ func (tx *Tx) writableSlow(verb, name string) error {
 
 func (tx *Tx) reg() *tree.Tree {
 	if !tx.regReady {
-		tx.db.resetRegistry(&tx.regState, tx.regRoot, tx.r, tx.regW)
+		w := tx.w
+		if tx.deferRegistry {
+			w = nil
+		}
+		tx.db.resetRegistry(&tx.regState, tx.regRoot, tx.regR, w)
 		tx.regReady = true
+	}
+	if tx.deferRegistry {
+		tx.regState.ClearHint()
 	}
 	return &tx.regState
 }
@@ -177,11 +186,11 @@ func (tx *Tx) putOpen(name string, h *Tree) {
 }
 
 func (tx *Tx) reset(db *DB, r tree.PageReader, w tree.PageWriter, regRoot node.UnitID, seq uint64) {
-	tx.resetWith(db, r, w, w, regRoot, seq, false)
+	tx.resetWith(db, r, w, r, regRoot, seq, false)
 }
 
-func (tx *Tx) resetWith(db *DB, r tree.PageReader, w, regW tree.PageWriter, regRoot node.UnitID, seq uint64, deferRegistry bool) {
-	tx.db, tx.r, tx.w, tx.regW, tx.regRoot, tx.seq = db, r, w, regW, regRoot, seq
+func (tx *Tx) resetWith(db *DB, r tree.PageReader, w tree.PageWriter, regR tree.PageReader, regRoot node.UnitID, seq uint64, deferRegistry bool) {
+	tx.db, tx.r, tx.w, tx.regR, tx.regRoot, tx.seq = db, r, w, regR, regRoot, seq
 	tx.regReady = false
 	tx.poisoned = nil
 	tx.clearScope()
@@ -222,7 +231,7 @@ func (tx *Tx) setScope(names []string) {
 	tx.scope = tx.scopeMap
 }
 
-func (db *DB) acquireGroupTx(rw tree.PageWriter, regRoot node.UnitID, seq uint64) *Tx {
+func (db *DB) acquireGroupTx(sh *pager.Shard, regRoot node.UnitID, seq uint64) *Tx {
 	var tx *Tx
 	if !freshHandles && len(db.groupTxs) > 0 {
 		last := len(db.groupTxs) - 1
@@ -232,7 +241,7 @@ func (db *DB) acquireGroupTx(rw tree.PageWriter, regRoot node.UnitID, seq uint64
 	} else {
 		tx = &Tx{}
 	}
-	tx.resetWith(db, rw, rw, nil, regRoot, seq, true)
+	tx.resetWith(db, sh, sh, sh.CommittedReader(), regRoot, seq, true)
 	return tx
 }
 
@@ -244,7 +253,7 @@ func (db *DB) releaseGroupTx(tx *Tx) {
 }
 
 func (tx *Tx) release() {
-	tx.db, tx.r, tx.w, tx.regW = nil, nil, nil, nil
+	tx.db, tx.r, tx.w, tx.regR = nil, nil, nil, nil
 	tx.clearScope()
 	tx.poisoned = nil
 	if len(tx.dropped) > 0 {
@@ -268,6 +277,7 @@ func (tx *Tx) release() {
 		tx.snapNames = tx.snapNames[:0]
 		tx.snapRoots = tx.snapRoots[:0]
 		tx.snapDirty = tx.snapDirty[:0]
+		tx.snapEpochs = tx.snapEpochs[:0]
 		tx.snapRecs = tx.snapRecs[:0]
 	}
 	if tx.regReady {
@@ -571,9 +581,11 @@ func (tx *Tx) DropTreeLenient(name string) (DropReport, error) {
 type txSnap struct {
 	regRoot             node.UnitID
 	regDirty            bool
+	regEpoch            uint8
 	names               []string
 	roots               []node.UnitID
 	dirty               []bool
+	epochs              []uint8
 	recs                []tree.RegRecord
 	droppedLen          int
 	createdLen          int
@@ -585,41 +597,50 @@ func (tx *Tx) snap() txSnap {
 	names := tx.snapNames[:0]
 	roots := tx.snapRoots[:0]
 	dirty := tx.snapDirty[:0]
+	epochs := tx.snapEpochs[:0]
 	recs := tx.snapRecs[:0]
 	if tx.open0 != nil {
 		names = append(names, tx.open0Name)
 		roots = append(roots, tx.open0.t.Root())
 		dirty = append(dirty, tx.open0.t.Dirty())
+		epochs = append(epochs, tx.open0.t.RootMaxEpoch())
 		recs = append(recs, tx.open0.ent.rec)
 	}
 	for _, sl := range tx.openRest {
 		names = append(names, sl.name)
 		roots = append(roots, sl.h.t.Root())
 		dirty = append(dirty, sl.h.t.Dirty())
+		epochs = append(epochs, sl.h.t.RootMaxEpoch())
 		recs = append(recs, sl.h.ent.rec)
 	}
 	for name, h := range tx.open {
 		names = append(names, name)
 		roots = append(roots, h.t.Root())
 		dirty = append(dirty, h.t.Dirty())
+		epochs = append(epochs, h.t.RootMaxEpoch())
 		recs = append(recs, h.ent.rec)
 	}
 	tx.snapNames = names
 	tx.snapRoots = roots
 	tx.snapDirty = dirty
+	tx.snapEpochs = epochs
 	tx.snapRecs = recs
 	regRoot := tx.regRoot
 	regDirty := false
+	regEpoch := uint8(0)
 	if tx.regReady {
 		regRoot = tx.regState.Root()
 		regDirty = tx.regState.Dirty()
+		regEpoch = tx.regState.RootMaxEpoch()
 	}
 	return txSnap{
 		regRoot:    regRoot,
 		regDirty:   regDirty,
+		regEpoch:   regEpoch,
 		names:      names,
 		roots:      roots,
 		dirty:      dirty,
+		epochs:     epochs,
 		recs:       recs,
 		droppedLen: len(tx.dropped),
 		createdLen: len(tx.created),
@@ -631,7 +652,7 @@ func (tx *Tx) snap() txSnap {
 func (tx *Tx) restore(s txSnap) {
 	tx.poisoned = nil
 	if tx.regReady {
-		tx.regState.SetRoot(s.regRoot, s.regDirty)
+		tx.regState.SetRoot(s.regRoot, s.regDirty, s.regEpoch)
 	} else {
 		tx.regRoot = s.regRoot
 	}
@@ -652,7 +673,7 @@ func (tx *Tx) restore(s txSnap) {
 		kept[name] = struct{}{}
 		_, rd := reDropped[name]
 		if h, ok := tx.getOpen(name); ok && !rd {
-			h.t.SetRoot(s.roots[i], s.dirty[i])
+			h.t.SetRoot(s.roots[i], s.dirty[i], s.epochs[i])
 			h.ent.rec.Root = s.roots[i]
 			continue
 		} else if ok {
@@ -666,7 +687,7 @@ func (tx *Tx) restore(s txSnap) {
 		if err != nil {
 			panic(fmt.Sprintf("pando: rollback cannot rebuild %q: %v", name, err))
 		}
-		tx.openHandle(name, &ent, s.roots[i]).t.SetRoot(s.roots[i], s.dirty[i])
+		tx.openHandle(name, &ent, s.roots[i]).t.SetRoot(s.roots[i], s.dirty[i], s.epochs[i])
 	}
 	if tx.open0 != nil {
 		if _, ok := kept[tx.open0Name]; !ok {
@@ -746,6 +767,21 @@ func (tx *Tx) foldInto(leader *Tx) error {
 		}
 	}
 	return tx.writeRoots(leader, "fold")
+}
+
+func (tx *Tx) freezeOpenEpochs() {
+	if tx.regReady {
+		tx.regState.FreezeRootEpoch()
+	}
+	if tx.open0 != nil {
+		tx.open0.t.FreezeRootEpoch()
+	}
+	for _, sl := range tx.openRest {
+		sl.h.t.FreezeRootEpoch()
+	}
+	for _, h := range tx.open {
+		h.t.FreezeRootEpoch()
+	}
 }
 
 func (tx *Tx) flushRegistry() error {

@@ -95,6 +95,9 @@ func (p *Pager) AllocWindowRun(n int) (node.UnitID, []byte, bool) {
 // consecutive node frames of frameUnits units each, digest-stamped per
 // frame at window close. AllocWindowRun's fallback contract applies.
 func (p *Pager) AllocWindowFrames(frames, frameUnits int) (node.UnitID, []byte, bool) {
+	if p.hasPendingRPL {
+		panic("pager: mutation or savepoint after prepareCommit")
+	}
 	n := frames * frameUnits
 	if p.forceSlab {
 		return 0, nil, false

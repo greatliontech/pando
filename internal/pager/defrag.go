@@ -186,6 +186,9 @@ func (p *Pager) defragTargetsInto(dst []node.UnitRange, window, m int) ([]node.U
 // batch (REQ-maint-defrag's unified re-entry) — removal here is what
 // keeps each page listed exactly once (REQ-reclaim-conservation).
 func (p *Pager) PoolDrainRegion(lo, hi node.UnitID) []node.UnitID {
+	if p.hasPendingRPL {
+		panic("pager: mutation or savepoint after prepareCommit")
+	}
 	// No normalization needed: the excise conserves per run in any
 	// pool shape (stale-head-safe, tombstone-dropping), and the
 	// drained ids' durable listing is canonicalized downstream —
@@ -207,6 +210,9 @@ func (p *Pager) PoolDrainRegion(lo, hi node.UnitID) []node.UnitID {
 // re-qualify at the bootstrap cadence, which is correct (their
 // contents may have any shape by then).
 func (p *Pager) MarkPacked(lo, hi node.UnitID) {
+	if p.hasPendingRPL {
+		panic("pager: mutation or savepoint after prepareCommit")
+	}
 	// Sorted insertion. Non-overlap is guaranteed by the CHOOSER, not
 	// here: defragScan excludes every window overlapping a ledger
 	// entry, so a mark's range can never span a live one (being
@@ -482,6 +488,9 @@ func (p *Pager) servableFit(first node.UnitID, count, n int, bestFit bool) (star
 }
 
 func (p *Pager) MaintCanAlloc(n, reserveFrames, frameUnits int) bool {
+	if p.hasPendingRPL {
+		panic("pager: mutation or savepoint after prepareCommit")
+	}
 	for {
 		if p.maintWindow(n, reserveFrames, frameUnits) {
 			return true

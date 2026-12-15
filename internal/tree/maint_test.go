@@ -902,6 +902,131 @@ func TestRelocateCircuitSliceGateCacheInvalidationAndPoison(t *testing.T) {
 	if !errors.Is(gerr, ErrPoisoned) {
 		t.Fatalf("RelocateCircuitSlice on poisoned Tree = %v, want ErrPoisoned", gerr)
 	}
+
+	// 5. Below-window unshadowed BranchBuffered node with both an in-window sidecar
+	// and an in-window separator KeyExt: when sidecar relocation runs out of budget
+	// (rw.stopped = true), remapExtents must NOT allocate a dead COW shadow for the
+	// branch (takenUnits == 0 when paused before the first sidecar move), while still
+	// failing closed with ErrCorrupt if the separator KeyExt is corrupt or duplicate.
+	t.Run("stopped-sidecar-skips-dead-sepext-branch-shadow", func(t *testing.T) {
+		bcfg := node.Config{
+			PageSize:    4096,
+			GroupTarget: 8,
+			LeafType:    node.PageLeafInterleaved,
+			BranchType:  node.PageBranchSegBuffer,
+			Checksums:   true,
+			SpillDepth:  2,
+		}
+		bcfg.InlineT = node.DeriveInlineT(&bcfg)
+		ll := node.LeafInterleaved{}
+		bb := node.BranchBuffered{}
+
+		buildFixture := func(mode string) (*memPager, *Tree, node.UnitID, node.UnitRange) {
+			mp := newMemPager()
+			longSepM := append([]byte("m/sep-"), bytes.Repeat([]byte{'m'}, bcfg.InlineT+200)...)
+			longSepZ := append([]byte("z/sep-"), bytes.Repeat([]byte{'z'}, bcfg.InlineT+200)...)
+
+			l0, l0Buf := mp.AllocFrames(1, 1)
+			clear(l0Buf)
+			ll.Build(&bcfg, l0Buf, []node.Entry{{Key: []byte("a/0"), Val: []byte("va")}})
+			lMid, lMidBuf := mp.AllocFrames(1, 1)
+			clear(lMidBuf)
+			ll.Build(&bcfg, lMidBuf, []node.Entry{{Key: append(bytes.Clone(longSepM), '1'), Val: []byte("vm")}})
+			l1, l1Buf := mp.AllocFrames(1, 1)
+			clear(l1Buf)
+			ll.Build(&bcfg, l1Buf, []node.Entry{{Key: append(bytes.Clone(longSepZ), '1'), Val: []byte("vz")}})
+			bRoot, bRootBuf := mp.AllocFrames(1, 1)
+			clear(bRootBuf)
+
+			// Window starts strictly above l0, lMid, l1, and bRoot so the branch itself
+			// is below-window and unshadowed, while its sidecar and separator KeyExt sit in-window.
+			winLo := mp.next
+			sideID, sideBuf := mp.AllocFrames(1, 1)
+			clear(sideBuf)
+			node.InitSidecar(&bcfg, sideBuf)
+
+			tail := longSepZ[bcfg.InlineT:]
+			seed := NewWriter(bcfg, ll, bb, 0, mp, nil)
+			sepExtHead := seed.writeExtent(tail)
+			win := node.UnitRange{Lo: winLo, Hi: mp.next}
+
+			switch mode {
+			case "valid":
+				bb.Build(&bcfg, bRootBuf, []node.Sep{{
+					Key:    longSepZ[:bcfg.InlineT],
+					KeyExt: &node.KeyExtentRef{Page: sepExtHead, Len: uint32(len(longSepZ))},
+					Ptr:    l1,
+				}}, l0)
+			case "dup-sepext":
+				bb.Build(&bcfg, bRootBuf, []node.Sep{
+					{
+						Key:    longSepM[:bcfg.InlineT],
+						KeyExt: &node.KeyExtentRef{Page: sepExtHead, Len: uint32(len(longSepM))},
+						Ptr:    lMid,
+					},
+					{
+						Key:    longSepZ[:bcfg.InlineT],
+						KeyExt: &node.KeyExtentRef{Page: sepExtHead, Len: uint32(len(longSepZ))},
+						Ptr:    l1,
+					},
+				}, l0)
+			case "corrupt-len":
+				bb.Build(&bcfg, bRootBuf, []node.Sep{{
+					Key:    longSepZ[:bcfg.InlineT],
+					KeyExt: &node.KeyExtentRef{Page: sepExtHead, Len: uint32(bcfg.InlineT)},
+					Ptr:    l1,
+				}}, l0)
+			}
+			if ok, serr := bb.SetSidecar(&bcfg, bRootBuf, sideBuf, sideID); serr != nil || !ok {
+				t.Fatalf("SetSidecar: ok=%v err=%v", ok, serr)
+			}
+			node.SetSubtreeBuffered(bRootBuf, true)
+			mp.commitAll()
+			mp.takenUnits = 0
+
+			trB := &Tree{}
+			trB.ResetWriterBound(bcfg, ll, bb, bb, bRoot, mp, nil)
+			return mp, trB, bRoot, win
+		}
+
+		// (a) Valid separator KeyExt paused on sidecar budget exhaustion before first sidecar move:
+		// zero units allocated (no wasted branch shadow), branch unretired, pause path recorded.
+		mp, trB, bRoot, win := buildFixture("valid")
+		moved, _, paused, done, err := trB.RelocateCircuitSlice(
+			[]node.UnitRange{win}, 0, 0, nil, grant, &RelocEscalation{used: true},
+		)
+		if err != nil || done || paused == nil || moved != 0 {
+			t.Fatalf("paused sidecar slice = (moved=%d, paused=%v, done=%v, err=%v), want (0, non-nil, false, nil)",
+				moved, paused, done, err)
+		}
+		if mp.takenUnits != 0 || trB.Dirty() || trB.Root() != bRoot || mp.retired[bRoot] != 0 {
+			t.Fatalf("remapExtents allocated wasted branch shadow while stopped: takenUnits=%d dirty=%v root=%d (was %d) retired=%d",
+				mp.takenUnits, trB.Dirty(), trB.Root(), bRoot, mp.retired[bRoot])
+		}
+		// Resuming with budget relocates both the sidecar and the separator KeyExt cleanly.
+		moved2, _, paused2, done2, err2 := trB.RelocateCircuitSlice(
+			[]node.UnitRange{win}, 16, 0, paused, grant, nil,
+		)
+		if err2 != nil || !done2 || paused2 != nil || moved2 < 2 {
+			t.Fatalf("resumed slice = (moved=%d, paused=%v, done=%v, err=%v), want (>=2, nil, true, nil)",
+				moved2, paused2, done2, err2)
+		}
+
+		// (b) Corrupt or duplicate separator KeyExt MUST still fail closed with ErrCorrupt
+		// even when sidecar relocation already set rw.stopped = true!
+		for _, badMode := range []string{"dup-sepext", "corrupt-len"} {
+			mpBad, trBad, _, badWin := buildFixture(badMode)
+			_, _, _, _, berr := trBad.RelocateCircuitSlice(
+				[]node.UnitRange{badWin}, 0, 0, nil, grant, &RelocEscalation{used: true},
+			)
+			if !errors.Is(berr, ErrCorrupt) || trBad.Poisoned() == nil {
+				t.Fatalf("%s while stopped err = %v (poisoned=%v), want ErrCorrupt", badMode, berr, trBad.Poisoned())
+			}
+			if mpBad.takenUnits != 0 {
+				t.Fatalf("%s allocated %d units before failing closed, want 0", badMode, mpBad.takenUnits)
+			}
+		}
+	})
 }
 
 func TestReleasePagesScrubsEncryptedJudgedScratch(t *testing.T) {

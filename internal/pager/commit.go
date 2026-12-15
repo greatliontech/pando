@@ -56,6 +56,9 @@ func (p *Pager) place(n int) (node.UnitID, bool) {
 // (AllocWindowFrames bypasses this on purpose: mapping buffers) and
 // counts there.
 func (p *Pager) allocUnits(n int) (node.UnitID, bool) {
+	if p.hasPendingRPL {
+		panic("pager: mutation or savepoint after prepareCommit")
+	}
 	id, reused := p.place(n)
 	if reused {
 		p.reusedUnits += uint64(n)
@@ -383,7 +386,17 @@ func (p *Pager) Writable(id node.UnitID, n int) []byte {
 // units frozen by a savepoint, and 2 for units allocated after the
 // last savepoint.
 func (p *Pager) MaxAllocEpoch(first node.UnitID, n int) uint8 {
-	if n <= 0 || len(p.dirty) == 0 {
+	if n <= 0 {
+		return 0
+	}
+	cHW := p.committedReadableHW()
+	metaHW := node.UnitID(p.meta.HighWater)
+	if cHW < metaHW && first < metaHW {
+		if _, last := clampUnitSpan(first, n); last >= cHW {
+			return 2
+		}
+	}
+	if len(p.dirty) == 0 {
 		return 0
 	}
 	if n == 1 {
@@ -444,10 +457,15 @@ func (p *Pager) MaxAllocEpoch(first node.UnitID, n int) uint8 {
 // has MaxAllocEpoch(id, n) > maxEpoch, or (0, false) when every span is at or
 // below maxEpoch.
 func (p *Pager) FirstAllocEpochAbove(ids []node.UnitID, n int, maxEpoch uint8) (node.UnitID, bool) {
-	if n <= 0 || len(ids) == 0 || maxEpoch >= 2 || len(p.dirty) == 0 {
+	if n <= 0 || len(ids) == 0 || maxEpoch >= 2 {
 		return 0, false
 	}
-	if n == 1 {
+	cHW := p.committedReadableHW()
+	metaHW := node.UnitID(p.meta.HighWater)
+	if cHW >= metaHW && len(p.dirty) == 0 {
+		return 0, false
+	}
+	if n == 1 && cHW >= metaHW {
 		dMin, dMax := p.dirtyMin, p.dirtyMax
 		if maxEpoch == 0 || p.savedAllocLen == 0 {
 			for _, id := range ids {
@@ -488,12 +506,18 @@ func (p *Pager) FirstAllocEpochAbove(ids []node.UnitID, n int, maxEpoch uint8) (
 // Retire hands over pages the new state no longer references; the
 // commit lists them in the retired-page log under its seq.
 func (p *Pager) Retire(ids ...node.UnitID) {
+	if p.hasPendingRPL {
+		panic("pager: mutation or savepoint after prepareCommit")
+	}
 	p.retired = append(p.retired, ids...)
 }
 
 // RetireRun retires n consecutive units starting at first without variadic
 // slice allocation across interface boundaries.
 func (p *Pager) RetireRun(first node.UnitID, n int) {
+	if p.hasPendingRPL {
+		panic("pager: mutation or savepoint after prepareCommit")
+	}
 	for i := 0; i < n; i++ {
 		p.retired = append(p.retired, first+node.UnitID(i))
 	}
@@ -526,6 +550,10 @@ type Savepoint struct {
 	mkLen          int
 	leakMark       int
 	releaseArmed   bool
+	stagedShrink   int64
+	stagedReleased uint64
+	hasPendingRPL  bool
+	pendingRPL     rplUpdate
 	packed         []node.UnitRange
 }
 
@@ -542,6 +570,9 @@ func (p *Pager) Save() Savepoint {
 // SaveInto opens a savepoint into *sp, reusing sp's slice backing arrays.
 // Callers nesting multiple live savepoints must use distinct Savepoint values.
 func (p *Pager) SaveInto(sp *Savepoint) {
+	if p.hasPendingRPL {
+		panic("pager: mutation or savepoint after prepareCommit")
+	}
 	sp.hw = p.highWater
 	sp.retLen = len(p.retired)
 	sp.allocLen = len(p.batchAllocs)
@@ -570,6 +601,10 @@ func (p *Pager) SaveInto(sp *Savepoint) {
 	sp.mkLen = len(p.pendingMk)
 	sp.leakMark = p.leakMark
 	sp.releaseArmed = p.releaseArmed
+	sp.stagedShrink = p.stagedShrink
+	sp.stagedReleased = p.stagedReleased
+	sp.hasPendingRPL = p.hasPendingRPL
+	sp.pendingRPL = p.pendingRPL
 	// By value, like pool: strikes only DROP entries, so within a
 	// batch len(p.packed) can fall below any recorded watermark —
 	// a length-based truncation would re-extend over the
@@ -690,10 +725,10 @@ func (p *Pager) RollbackTo(sp Savepoint) {
 	}
 	p.dirtyMin = sp.dirtyMin
 	p.dirtyMax = sp.dirtyMax
-	p.hasPendingRPL = false
-	p.pendingRPL = rplUpdate{}
-	if p.stagedShrink != 0 || p.stagedReleased != 0 {
-		p.stagedShrink, p.stagedReleased = 0, 0
+	p.hasPendingRPL = sp.hasPendingRPL
+	p.pendingRPL = sp.pendingRPL
+	if p.stagedShrink != sp.stagedShrink || p.stagedReleased != sp.stagedReleased {
+		p.stagedShrink, p.stagedReleased = sp.stagedShrink, sp.stagedReleased
 		p.syncReleaseOwed()
 	}
 	p.releaseArmed = sp.releaseArmed
@@ -725,9 +760,12 @@ func (p *Pager) Shadow(id node.UnitID, n int) (node.UnitID, []byte, error) {
 			return nid, buf, nil
 		}
 	}
-	raw := p.rawRunAfterCleanHead(p.dirty, &p.dirtyBloom, p.dirtyMin, p.dirtyMax, node.UnitID(p.meta.HighWater), p.fileSize, id, n)
+	raw := p.rawRunAfterCleanHead(p.dirty, &p.dirtyBloom, p.dirtyMin, p.dirtyMax, p.committedReadableHW(), p.fileSize, id, n)
 	if raw == nil {
 		return 0, nil, errUnreadable("shadow", id, n)
+	}
+	if p.hasPendingRPL {
+		panic("pager: mutation or savepoint after prepareCommit")
 	}
 	buf := p.finishSlab(n, p.takeSlabLocked(n))
 	if _, err := readJudgedCommitted(p, buf, raw, id, n); err != nil {
@@ -781,12 +819,13 @@ func (p *Pager) releaseOrderedBatchAllocs(allocs []batchAlloc, copied bool) {
 // buffers — outside the node layouts' content region — and the buffers
 // are pager-owned again after Commit or Abort returns: the mapping
 // serves committed pages, and reused buffers carry undefined contents.
-func (p *Pager) Commit(root node.UnitID) error {
-	if err := p.Faulted(); err != nil {
-		return err
-	}
-	if p.readOnly {
-		return ErrReadOnly
+// prepareCommit runs any armed frontier release and composes the batch's
+// pending RPL segments at commit start so segment peels and frontier releases
+// are reflected in highWater, dirty, and pendingRPL before MaxSize and IO.
+// Idempotent within a batch; RollbackTo or Abort unwinds all prepared state.
+func (p *Pager) prepareCommit() {
+	if p.Faulted() != nil || p.readOnly || p.hasPendingRPL {
+		return
 	}
 	if p.releaseArmed {
 		// One release mechanism, both sync modes: the commit's meta
@@ -801,14 +840,23 @@ func (p *Pager) Commit(root node.UnitID) error {
 		// keeps it converging.
 		p.doRelease()
 	}
-	if !p.hasPendingRPL {
-		// Composed once per batch, before the grow (segments raise the
-		// frontier) and memoized: a retried Commit must reuse the same
-		// segments, not allocate another set. The memo assumes retry
-		// without further mutation — the caller's contract.
-		p.pendingRPL = p.composeRPL(p.meta.Seq + 1)
-		p.hasPendingRPL = true
+	// Composed once per batch, before the grow (segments raise the
+	// frontier) and memoized: a retried Commit must reuse the same
+	// segments, not allocate another set. Once hasPendingRPL is
+	// set, further allocations, retirements, shard folds, or
+	// savepoint captures panic until Commit, RollbackTo, or Abort.
+	p.pendingRPL = p.composeRPL(p.meta.Seq + 1)
+	p.hasPendingRPL = true
+}
+
+func (p *Pager) Commit(root node.UnitID) error {
+	if err := p.Faulted(); err != nil {
+		return err
 	}
+	if p.readOnly {
+		return ErrReadOnly
+	}
+	p.prepareCommit()
 	if uint64(p.highWater) > uint64(p.maxSize/UnitSize) {
 		return fmt.Errorf("%w: the batch's frontier (%d pages) exceeds MaxSize %d", ErrMaxSize, p.highWater, p.maxSize)
 	}

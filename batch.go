@@ -381,6 +381,7 @@ func batchAcquireCtx(batch []*update) (context.Context, func()) {
 // rollback closure onto the heap.
 func (db *DB) applyOne(tx *Tx, u *update, sh *pager.Shard, shardSP pager.ShardSavepoint) {
 	ts := tx.snap()
+	tx.freezeOpenEpochs()
 	defer func() {
 		if r := recover(); r != nil {
 			u.panicVal = r
@@ -559,14 +560,17 @@ func (db *DB) applyParallel(leader *Tx, groups [][]*update) error {
 	}
 	db.runShardGroup(groups[0], shards[0], txs[0])
 	wg.Wait()
-	var foldErr error
 	for i := range groups {
 		db.p.Fold(shards[i])
+		shards[i] = nil
+	}
+	var foldErr error
+	for i := range groups {
 		if foldErr == nil {
 			foldErr = txs[i].foldInto(leader)
 		}
 		db.releaseGroupTx(txs[i])
-		shards[i], txs[i] = nil, nil
+		txs[i] = nil
 		clear(groups[i])
 		groups[i] = groups[i][:0]
 	}
@@ -678,6 +682,7 @@ func (db *DB) runBatch(batch []*update) {
 	}
 	if commitErr != nil {
 		db.p.Abort()
+		db.restoreDefrag(&db.batchDefragSP)
 	} else if tx.anyDirty() || first {
 		commitErr = tx.flushRegistry()
 		retired := uint64(len(db.p.Retired()))

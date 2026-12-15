@@ -316,6 +316,17 @@ func (m *memPager) resetCounts() {
 	m.readTrace = m.readTrace[:0]
 }
 
+func (m *memPager) setUnitEpoch(id node.UnitID, ep uint8) {
+	if m.epochOverride == nil {
+		m.epochOverride = make(map[node.UnitID]uint8)
+	}
+	m.epochOverride[id] = ep
+}
+
+func (m *memPager) clearUnitEpoch(id node.UnitID) {
+	delete(m.epochOverride, id)
+}
+
 func (m *memPager) markSiblingUnits(first node.UnitID, n int) {
 	if m.epochOverride == nil {
 		m.epochOverride = make(map[node.UnitID]uint8)

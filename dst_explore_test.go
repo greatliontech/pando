@@ -1294,3 +1294,273 @@ func TestDSTExploreUpdateContextCancelAndClose(t *testing.T) {
 		return runErr
 	})
 }
+
+// TestDSTExploreGroupCommitCollapseRollbackAndReuse uses systematic DPOR schedule
+// exploration (simulation.ExploreTest) to explore concurrent multi-closure
+// group-commit schedules combining dropped-donor RPL reuse, unary root collapse,
+// error/panic savepoint rollbacks, CompactStep/DefragStep, concurrent Snapshot
+// readers, and reopen + Scrub verification.
+func TestDSTExploreGroupCommitCollapseRollbackAndReuse(t *testing.T) {
+	errIntentionalRollback := errors.New("intentional group-commit rollback")
+	simulation.ExploreTest(t, 23, simulation.ExploreOptions{
+		Mode:         simulation.Exhaustive,
+		MaxSchedules: 48,
+	}, func() error {
+		var viol dstViol
+		simulation.Host("db", func() {
+			db, err := pando.Create(dstPath, pando.Options{MaxSize: 1 << 25, Anchored: true}, func(tx *pando.Tx) error {
+				donor, err := tx.CreateTree("donor", pando.TreeConfig{})
+				if err != nil {
+					return err
+				}
+				for i := 0; i < 32; i++ {
+					if err := donor.Put([]byte(fmt.Sprintf("d/%03d", i)), bytes.Repeat([]byte{'d'}, 180)); err != nil {
+						return err
+					}
+				}
+				ta, err := tx.CreateTree("a", pando.TreeConfig{})
+				if err != nil {
+					return err
+				}
+				tb, err := tx.CreateTree("b", pando.TreeConfig{
+					Branch:       pando.BranchBuffered,
+					BufferFence:  true,
+					SidecarDepth: 1,
+				})
+				if err != nil {
+					return err
+				}
+				for i := 0; i < 24; i++ {
+					k := []byte(fmt.Sprintf("row/%03d", i))
+					v := bytes.Repeat([]byte{byte('a' + i%26)}, 160)
+					if err := ta.Put(k, v); err != nil {
+						return err
+					}
+					if err := tb.Put(k, v); err != nil {
+						return err
+					}
+				}
+				if _, err := tx.CreateTree("scratch", pando.TreeConfig{}); err != nil {
+					return err
+				}
+				pin, err := tx.CreateTree("z_pin", pando.TreeConfig{})
+				if err != nil {
+					return err
+				}
+				return pin.Put([]byte("pin"), []byte("1"))
+			})
+			if err != nil {
+				viol.record(err)
+				return
+			}
+			// Drop donor and Checkpoint so RPL holds eligible retired runs for FIFO reuse.
+			if err := db.Update(context.Background(), func(tx *pando.Tx) error {
+				return tx.DropTree("donor")
+			}); err != nil {
+				_ = db.Close()
+				viol.record(err)
+				return
+			}
+			if err := db.Checkpoint(context.Background()); err != nil {
+				_ = db.Close()
+				viol.record(err)
+				return
+			}
+
+			var wg sync.WaitGroup
+
+			// Writer 1: collapses "a" and "b" to 1 leaf via DeleteRange, probes Get hints
+			// and write-tx Cursor, and re-populates using donor's RPL runs.
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				runtime.Gosched()
+				viol.record(db.Update(context.Background(), func(tx *pando.Tx) error {
+					ta, err := tx.Tree("a")
+					if err != nil {
+						return err
+					}
+					if err := ta.DeleteRange([]byte("row/001"), nil); err != nil {
+						return err
+					}
+					for i := 0; i < 2; i++ {
+						if _, ok, gerr := ta.Get([]byte("row/000")); gerr != nil || !ok {
+							return fmt.Errorf("ta Get(row/000) after collapse = (ok=%v, err=%v)", ok, gerr)
+						}
+					}
+					c := ta.Cursor()
+					if !c.First() {
+						return fmt.Errorf("ta Cursor.First() = false: %v", c.Err())
+					}
+					if _, verr := c.Value(); verr != nil {
+						return verr
+					}
+					tb, err := tx.Tree("b")
+					if err != nil {
+						return err
+					}
+					if err := tb.DeleteRange([]byte("row/001"), nil); err != nil {
+						return err
+					}
+					for i := 0; i < 8; i++ {
+						k := []byte(fmt.Sprintf("reused/%02d", i))
+						v := bytes.Repeat([]byte{'R'}, 180)
+						if err := ta.Put(k, v); err != nil {
+							return err
+						}
+						if err := tb.Put(k, v); err != nil {
+							return err
+						}
+					}
+					return nil
+				}))
+			}()
+
+			// Writer 2: co-batches error and panic savepoint rollbacks (including DropTreeLenient rollback!).
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for round := 0; round < 2; round++ {
+					runtime.Gosched()
+					if round == 0 {
+						uerr := db.Update(context.Background(), func(tx *pando.Tx) error {
+							if _, err := tx.DropTreeLenient("scratch"); err != nil {
+								return err
+							}
+							ta, err := tx.Tree("a")
+							if err != nil {
+								return err
+							}
+							if err := ta.Put([]byte("leaked/err"), []byte("no")); err != nil {
+								return err
+							}
+							return errIntentionalRollback
+						})
+						if !errors.Is(uerr, errIntentionalRollback) {
+							viol.record(fmt.Errorf("round 0 rollback err = %v", uerr))
+							return
+						}
+					} else {
+						func() {
+							defer func() {
+								if r := recover(); r == nil {
+									viol.record(fmt.Errorf("expected panic propagation"))
+								}
+							}()
+							_ = db.Update(context.Background(), func(tx *pando.Tx) error {
+								tb, err := tx.Tree("b")
+								if err != nil {
+									return err
+								}
+								_ = tb.Put([]byte("leaked/panic"), []byte("no"))
+								panic("intentional panic rollback")
+							})
+						}()
+					}
+				}
+			}()
+
+			// Writer 3: online CompactStep + DefragStep + Checkpoint.
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				runtime.Gosched()
+				if _, err := db.CompactStep(context.Background(), 6); err != nil {
+					viol.record(fmt.Errorf("CompactStep: %w", err))
+					return
+				}
+				if _, err := db.DefragStep(context.Background(), 6); err != nil {
+					viol.record(fmt.Errorf("DefragStep: %w", err))
+					return
+				}
+				viol.record(db.Checkpoint(context.Background()))
+			}()
+
+			// Concurrent Snapshot reader verifying zero leaked rollback keys and valid values.
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for i := 0; i < 2; i++ {
+					runtime.Gosched()
+					sn, err := db.Snapshot()
+					if err != nil {
+						viol.record(err)
+						return
+					}
+					verr := sn.View(func(tx *pando.Tx) error {
+						for _, tn := range []string{"a", "b"} {
+							tr, err := tx.Tree(tn)
+							if err != nil {
+								return err
+							}
+							if _, ok, err := tr.Get([]byte("leaked/err")); err != nil || ok {
+								return fmt.Errorf("%s leaked/err=(%v, %v)", tn, ok, err)
+							}
+							if _, ok, err := tr.Get([]byte("leaked/panic")); err != nil || ok {
+								return fmt.Errorf("%s leaked/panic=(%v, %v)", tn, ok, err)
+							}
+							if _, ok, err := tr.Get([]byte("row/000")); err != nil || !ok {
+								return fmt.Errorf("%s missing row/000=(%v, %v)", tn, ok, err)
+							}
+						}
+						// "scratch" must never disappear (its lenient drop rolled back).
+						if _, err := tx.Tree("scratch"); err != nil {
+							return fmt.Errorf("scratch missing: %w", err)
+						}
+						return nil
+					})
+					_ = sn.Close()
+					if verr != nil {
+						viol.record(verr)
+						return
+					}
+				}
+			}()
+
+			wg.Wait()
+			if viol.err != nil {
+				_ = db.Close()
+				return
+			}
+			rep, serr := db.Scrub(context.Background())
+			if serr != nil || len(rep.Faults) != 0 {
+				_ = db.Close()
+				viol.record(fmt.Errorf("live Scrub err=%v faults=%v", serr, rep.Faults))
+				return
+			}
+			if err := db.Close(); err != nil {
+				viol.record(fmt.Errorf("Close: %w", err))
+				return
+			}
+
+			rdb, err := pando.Open(dstPath, pando.Options{MaxSize: 1 << 25})
+			if err != nil {
+				viol.record(fmt.Errorf("reopen: %w", err))
+				return
+			}
+			defer rdb.Close()
+			rep2, serr2 := rdb.Scrub(context.Background())
+			if serr2 != nil || len(rep2.Faults) != 0 {
+				viol.record(fmt.Errorf("reopened Scrub err=%v faults=%v", serr2, rep2.Faults))
+				return
+			}
+			viol.record(rdb.View(func(tx *pando.Tx) error {
+				for _, tn := range []string{"a", "b"} {
+					tr, err := tx.Tree(tn)
+					if err != nil {
+						return err
+					}
+					if _, ok, err := tr.Get([]byte("reused/07")); err != nil || !ok {
+						return fmt.Errorf("reopened %s missing reused/07=(%v, %v)", tn, ok, err)
+					}
+					if _, ok, err := tr.Get([]byte("leaked/err")); err != nil || ok {
+						return fmt.Errorf("reopened %s leaked/err=(%v, %v)", tn, ok, err)
+					}
+				}
+				_, err := tx.Tree("scratch")
+				return err
+			}))
+		})
+		return viol.err
+	})
+}

@@ -237,6 +237,9 @@ func (c *Cursor) settleForwardBounded(i int) bool {
 		}
 		hiWin = 0
 	}
+	if c.t.w != nil {
+		hiWin = 0
+	}
 	c.idx, c.valid, c.plainWin = i, true, hiWin
 	return true
 }
@@ -263,6 +266,9 @@ func (c *Cursor) settleBackwardBounded(i int) bool {
 				return false
 			}
 		}
+	}
+	if c.t.w != nil {
+		hiWin = 0
 	}
 	c.idx, c.valid, c.plainWin = i, true, hiWin
 	return true

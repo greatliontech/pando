@@ -2,9 +2,13 @@ package pager
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
+	"math"
 	"sync"
 	"testing"
+
+	"github.com/zeebo/xxh3"
 
 	"github.com/greatliontech/pando/internal/node"
 )
@@ -740,4 +744,223 @@ func TestFrameTrackVerifiedBoundsByCommittedHighWater(t *testing.T) {
 		t.Fatalf("Pager.FrameTrackVerified(%d >= committedHW %d) = %v, want ErrStructure", staleID, committedHW, err)
 	}
 	p.Abort()
+}
+
+func TestShardCommittedReaderRejectsDirtyAndServesCommitted(t *testing.T) {
+	encKey := bytes.Repeat([]byte{0x33}, 32)
+	for _, tc := range []struct {
+		name string
+		opt  Options
+	}{
+		{"plain", Options{poisonRecycled: true, MaxSize: 1 << 24, Checksums: false}},
+		{"checksums", Options{poisonRecycled: true, MaxSize: 1 << 24, Checksums: true}},
+		{"encrypted", Options{poisonRecycled: true, MaxSize: 1 << 24, Checksums: true, EncryptionKey: encKey}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opt := tc.opt
+			opt.VFS = newMemVFS()
+			p, err := openOrCreate("", opt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer p.Close()
+
+			keepFrame, kb := p.AllocFrames(1, 1)
+			wantKeep := payload(p.UnitSize(), 11, 1)[:256]
+			copy(kb, wantKeep)
+
+			retFrame1, rb1 := p.AllocFrames(1, 1)
+			copy(rb1, payload(p.UnitSize(), 11, 2))
+
+			retFrame2, rb2 := p.AllocFrames(1, 1)
+			copy(rb2, payload(p.UnitSize(), 11, 3))
+
+			const extLen = uint64(512)
+			keepExt, khb, kbody := p.AllocExtent(extLen)
+			clear(khb)
+			khb[0] = node.PageOverflowHead
+			binary.LittleEndian.PutUint64(khb[node.ExtentLenOff:], extLen)
+			wantKeepExt := bytes.Repeat([]byte{0xA5}, int(extLen))
+			copy(kbody, wantKeepExt)
+			if p.Checksums() {
+				binary.LittleEndian.PutUint64(khb[node.ExtentRunDigestOff:], xxh3.Hash(kbody[:extLen]))
+			}
+
+			retExt, rhb, rbody := p.AllocExtent(extLen)
+			clear(rhb)
+			rhb[0] = node.PageOverflowHead
+			binary.LittleEndian.PutUint64(rhb[node.ExtentLenOff:], extLen)
+			copy(rbody, bytes.Repeat([]byte{0x5A}, int(extLen)))
+			if p.Checksums() {
+				binary.LittleEndian.PutUint64(rhb[node.ExtentRunDigestOff:], xxh3.Hash(rbody[:extLen]))
+			}
+
+			pinTail, ptb := p.AllocFrames(1, 1)
+			copy(ptb, payload(p.UnitSize(), 11, 9))
+
+			if err := p.Commit(keepFrame); err != nil {
+				t.Fatal(err)
+			}
+			p.Snapshot()
+
+			keepHBCommitted, err := p.Frame(keepExt, 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			keepHB := append([]byte(nil), keepHBCommitted...)
+			retHBCommitted, err := p.Frame(retExt, 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			retHB := append([]byte(nil), retHBCommitted...)
+
+			if _, err := p.ExtentBody(keepExt, keepHB, extLen); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := p.ExtentBody(retExt, retHB, extLen); err != nil {
+				t.Fatal(err)
+			}
+
+			// Retire retFrame1, retFrame2, and [retExt, retExt+2) in commit 2 so they
+			// are immediately eligible for reuse by Shard allocations.
+			p.Retire(retFrame1, retFrame2, retExt, retExt+1)
+			if err := p.Commit(pinTail); err != nil {
+				t.Fatal(err)
+			}
+			p.Snapshot()
+
+			s := p.NewShard()
+			var sink interface{ Readable(node.UnitID, int) bool }
+			if allocs := testing.AllocsPerRun(20, func() {
+				sink = s.CommittedReader()
+			}); allocs != 0 {
+				t.Fatalf("Shard.CommittedReader() interface boxing allocated %.1f B/op, want 0", allocs)
+			}
+			_ = sink
+			cr := s.CommittedReader()
+
+			// Before shard allocations: committed frames and extents read cleanly.
+			if cr.Readable(keepFrame, 0) || cr.Readable(keepFrame, -1) || !cr.Readable(keepFrame, 1) {
+				t.Fatal("CommittedReader.Readable edge bounds mismatch")
+			}
+			if got := cr.Run(keepFrame, 1); !bytes.Equal(got[:len(wantKeep)], wantKeep) {
+				t.Fatal("CommittedReader.Run(keepFrame) mismatch")
+			}
+			if got, err := cr.Frame(keepFrame, 1); err != nil || !bytes.Equal(got[:len(wantKeep)], wantKeep) {
+				t.Fatalf("CommittedReader.Frame(keepFrame) = err %v", err)
+			}
+			if got, _, err := cr.FrameTrackVerified(keepFrame, 1); err != nil || !bytes.Equal(got[:len(wantKeep)], wantKeep) {
+				t.Fatalf("CommittedReader.FrameTrackVerified(keepFrame) = err %v", err)
+			}
+			if got, err := cr.ReadJudged(nil, keepFrame, 1); err != nil || !bytes.Equal(got[:len(wantKeep)], wantKeep) {
+				t.Fatalf("CommittedReader.ReadJudged(keepFrame) = err %v", err)
+			}
+			if got, err := cr.ExtentBody(keepExt, keepHB, extLen); err != nil || !bytes.Equal(got, wantKeepExt) {
+				t.Fatalf("CommittedReader.ExtentBody(keepExt) = err %v", err)
+			}
+			if got, err := cr.ExtentBodyJudged(nil, keepExt, keepHB, extLen); err != nil || !bytes.Equal(got, wantKeepExt) {
+				t.Fatalf("CommittedReader.ExtentBodyJudged(keepExt) = err %v", err)
+			}
+			if p.Checksums() && (!cr.RunVerified(keepExt) || !cr.RunVerified(retExt)) {
+				t.Fatal("expected RunVerified=true on verified committed extent heads before reuse")
+			}
+			cr.MarkRunVerified(keepExt)
+
+			// Allocate retFrame1 first and freeze it behind a shard savepoint (Epoch 1),
+			// then allocate retFrame2, retExt, retExt+1, and a fresh unit >= committedHW (Epoch 2).
+			u1, b1 := s.AllocFrames(1, 1)
+			if u1 != retFrame1 {
+				t.Fatalf("first shard RPL pull = %d, want retFrame1=%d", u1, retFrame1)
+			}
+			copy(b1, payload(p.UnitSize(), 99, 1))
+			_ = s.Save()
+
+			var freshID node.UnitID
+			for i := 0; i < 16 && (s.MaxAllocEpoch(retFrame2, 1) < 2 || s.MaxAllocEpoch(retExt, 2) < 2 || freshID == 0); i++ {
+				uid, ub := s.AllocFrames(1, 1)
+				copy(ub, payload(p.UnitSize(), 99, 2+i))
+				if uid >= s.committedHW && freshID == 0 {
+					freshID = uid
+				}
+			}
+			if s.MaxAllocEpoch(retFrame1, 1) != 1 {
+				t.Fatalf("retFrame1 epoch = %d, want 1 (frozen)", s.MaxAllocEpoch(retFrame1, 1))
+			}
+			if s.MaxAllocEpoch(retFrame2, 1) != 2 || s.MaxAllocEpoch(retExt, 2) != 2 || freshID == 0 {
+				t.Fatalf("expected Epoch-2 reuse of retFrame2/retExt and freshID >= committedHW")
+			}
+
+			// Both Epoch-1 frozen dirty, Epoch-2 active dirty, and fresh >= committedHW must be rejected!
+			for _, u := range []node.UnitID{retFrame1, retFrame2, freshID} {
+				if !s.Readable(u, 1) {
+					t.Fatalf("Shard.Readable(%d) = false, want true on own dirty unit", u)
+				}
+				if cr.Readable(u, 1) {
+					t.Fatalf("CommittedReader.Readable(%d) = true, want false", u)
+				}
+				if cr.Run(u, 1) != nil {
+					t.Fatalf("CommittedReader.Run(%d) != nil, want nil", u)
+				}
+				if _, err := cr.Frame(u, 1); !errors.Is(err, node.ErrStructure) {
+					t.Fatalf("CommittedReader.Frame(%d) = %v, want ErrStructure", u, err)
+				}
+				if _, _, err := cr.FrameTrackVerified(u, 1); !errors.Is(err, node.ErrStructure) {
+					t.Fatalf("CommittedReader.FrameTrackVerified(%d) = %v, want ErrStructure", u, err)
+				}
+				if _, err := cr.ReadJudged(nil, u, 1); !errors.Is(err, node.ErrStructure) {
+					t.Fatalf("CommittedReader.ReadJudged(%d) = %v, want ErrStructure", u, err)
+				}
+			}
+
+			// Multi-unit partial overlap [keepFrame, keepFrame+2) straddling retFrame1 (keepFrame+1).
+			if keepFrame+1 != retFrame1 {
+				t.Fatalf("expected contiguous keepFrame=%d, retFrame1=%d", keepFrame, retFrame1)
+			}
+			if cr.Readable(keepFrame, 2) || cr.Run(keepFrame, 2) != nil {
+				t.Fatal("CommittedReader accepted 2-unit span straddling dirty retFrame1")
+			}
+			if _, err := cr.Frame(keepFrame, 2); !errors.Is(err, node.ErrStructure) {
+				t.Fatalf("CommittedReader.Frame(straddle) = %v, want ErrStructure", err)
+			}
+			if _, err := cr.ReadJudged(nil, keepFrame, 2); !errors.Is(err, node.ErrStructure) {
+				t.Fatalf("CommittedReader.ReadJudged(straddle) = %v, want ErrStructure", err)
+			}
+
+			// Dirty reused extent head/followers rejected by ExtentBody, ExtentBodyJudged, and RunVerified.
+			if cr.RunVerified(retExt) {
+				t.Fatal("CommittedReader.RunVerified(dirty retExt) = true, want false")
+			}
+			if _, err := cr.ExtentBody(retExt, retHB, extLen); !errors.Is(err, node.ErrStructure) {
+				t.Fatalf("CommittedReader.ExtentBody(dirty retExt) = %v, want ErrStructure", err)
+			}
+			if _, err := cr.ExtentBodyJudged(nil, retExt, retHB, extLen); !errors.Is(err, node.ErrStructure) {
+				t.Fatalf("CommittedReader.ExtentBodyJudged(dirty retExt) = %v, want ErrStructure", err)
+			}
+			if _, err := cr.ExtentBody(keepExt, keepHB, math.MaxUint64); !errors.Is(err, node.ErrStructure) {
+				t.Fatalf("CommittedReader.ExtentBody(overflow len) = %v, want ErrStructure", err)
+			}
+			if _, err := cr.ExtentBodyJudged(nil, keepExt, keepHB, math.MaxUint64); !errors.Is(err, node.ErrStructure) {
+				t.Fatalf("CommittedReader.ExtentBodyJudged(overflow len) = %v, want ErrStructure", err)
+			}
+
+			// Clean committed units remain readable alongside dirty ones.
+			if got, err := cr.Frame(keepFrame, 1); err != nil || !bytes.Equal(got[:len(wantKeep)], wantKeep) {
+				t.Fatalf("CommittedReader.Frame(keepFrame after dirty) = %v", err)
+			}
+			if got, err := cr.ExtentBody(keepExt, keepHB, extLen); err != nil || !bytes.Equal(got, wantKeepExt) {
+				t.Fatalf("CommittedReader.ExtentBody(keepExt after dirty) = %v", err)
+			}
+
+			p.Fold(s)
+			p.Abort()
+
+			// Pooled Shard reuse re-binds commReader.s cleanly.
+			s2 := p.NewShard()
+			if !s2.CommittedReader().Readable(keepFrame, 1) {
+				t.Fatal("pooled Shard.CommittedReader failed to read committed keepFrame")
+			}
+			p.Fold(s2)
+			p.Abort()
+		})
+	}
 }

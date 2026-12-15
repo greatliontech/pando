@@ -2883,3 +2883,1316 @@ func TestViewMidUpdateCacheRepopulationAndPartialMultiUnitReuse(t *testing.T) {
 		}
 	}
 }
+
+func TestUnaryCollapseAndRollbackPreserveRootEpochIsolation(t *testing.T) {
+	encKey := bytes.Repeat([]byte{0x5A}, 32)
+	for _, mode := range []struct {
+		name string
+		opt  Options
+	}{
+		{"checksums", Options{}},
+		{"encrypted", Options{EncryptionKey: encKey}},
+	} {
+		for _, arm := range []string{
+			"single-closure",
+			"multi-closure-rollback",
+			"multi-closure-drop-rollback",
+			"rpl-reuse-during-collapse",
+			"retained-write-tx-cursor-across-rpl-reuse",
+		} {
+			label := mode.name + "/" + arm
+			t.Run(label, func(t *testing.T) {
+				path := t.TempDir() + "/collapse-epoch.pando"
+				db, err := Create(path, mode.opt, func(tx *Tx) error {
+					if arm != "rpl-reuse-during-collapse" {
+						// Create a multi-leaf "pad" tree dropped BEFORE "donor" so FIFO RPL
+						// consumption serves pad's retired units to victim's Delete("z/only")
+						// shadow allocations and leaves donorLeaf unshadowed until "other" allocates.
+						pad, err := tx.CreateTree("pad", TreeConfig{})
+						if err != nil {
+							return err
+						}
+						for i := 0; i < 60; i++ {
+							if err := pad.Put(fmt.Appendf(nil, "p/%04d", i), bytes.Repeat([]byte{'p'}, 200)); err != nil {
+								return err
+							}
+						}
+					}
+					victim, err := tx.CreateTree("victim", TreeConfig{})
+					if err != nil {
+						return err
+					}
+					for i := 0; i < 25; i++ {
+						if err := victim.Put(fmt.Appendf(nil, "a/%04d", i), bytes.Repeat([]byte{'a'}, 120)); err != nil {
+							return err
+						}
+					}
+					if err := victim.Put([]byte("z/only"), bytes.Repeat([]byte{'z'}, 1200)); err != nil {
+						return err
+					}
+					if _, err := tx.CreateTree("other", TreeConfig{}); err != nil {
+						return err
+					}
+					if _, err := tx.CreateTree("scratch", TreeConfig{}); err != nil {
+						return err
+					}
+					donor, err := tx.CreateTree("donor", TreeConfig{})
+					if err != nil {
+						return err
+					}
+					if err := donor.Put([]byte("a/0"), []byte("donor-val")); err != nil {
+						return err
+					}
+					if err := donor.Put([]byte("a/1"), []byte("donor-val-2")); err != nil {
+						return err
+					}
+					tail, err := tx.CreateTree("z_tail", TreeConfig{})
+					if err != nil {
+						return err
+					}
+					return tail.Put([]byte("t"), []byte("pin"))
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				var donorLeaf, victimRoot node.UnitID
+				var vcfg node.Config
+				if err := db.View(func(tx *Tx) error {
+					dh, err := tx.Tree("donor")
+					if err != nil {
+						return err
+					}
+					vh, err := tx.Tree("victim")
+					if err != nil {
+						return err
+					}
+					donorLeaf = dh.t.Root()
+					victimRoot = vh.t.Root()
+					vcfg = vh.ent.cfg
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+
+				if err := db.Update(context.Background(), func(tx *Tx) error {
+					if arm != "rpl-reuse-during-collapse" {
+						if err := tx.DropTree("pad"); err != nil {
+							return err
+						}
+					}
+					return tx.DropTree("donor")
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if err := db.Close(); err != nil {
+					t.Fatal(err)
+				}
+
+				mutateDiskFrame(t, path, mode.opt, victimRoot, 1, func(plain []byte) {
+					if plain[0] != node.PageBranchPlain || node.Count(plain) != 1 {
+						t.Fatalf("expected 1-sep plain branch root on victim, got type=%#x count=%d", plain[0], node.Count(plain))
+					}
+					(node.BranchPlain{}).SetChild(&vcfg, plain, -1, donorLeaf)
+				})
+
+				db2, err := Open(path, mode.opt)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer db2.Close()
+
+				if arm == "rpl-reuse-during-collapse" {
+					uerr := db2.Update(context.Background(), func(tx *Tx) error {
+						vh, err := tx.Tree("victim")
+						if err != nil {
+							return err
+						}
+						_, err = vh.Delete([]byte("z/only"))
+						return err
+					})
+					if !errors.Is(uerr, ErrCorrupt) || !strings.Contains(uerr.Error(), "already retired") {
+						t.Fatalf("rpl-reuse-during-collapse err = %v, want ErrCorrupt(already retired)", uerr)
+					}
+					return
+				}
+
+				assertOtherEmpty := func() {
+					t.Helper()
+					if err := db2.View(func(tx *Tx) error {
+						oh, err := tx.Tree("other")
+						if err != nil {
+							return err
+						}
+						c := oh.Cursor()
+						if c.First() {
+							return fmt.Errorf("failed closure leaked key %q into other", c.Key())
+						}
+						return c.Err()
+					}); err != nil {
+						t.Fatal(err)
+					}
+				}
+
+				if arm == "retained-write-tx-cursor-across-rpl-reuse" {
+					uerr := db2.Update(context.Background(), func(tx *Tx) error {
+						vh, err := tx.Tree("victim")
+						if err != nil {
+							return err
+						}
+						c := vh.Cursor()
+						if !c.First() {
+							return fmt.Errorf("victim Cursor.First() = false: %v", c.Err())
+						}
+						if v0, verr := c.Value(); verr != nil || string(v0) != "donor-val" {
+							return fmt.Errorf("initial Cursor.Value() = (%q, %v)", v0, verr)
+						}
+						oh, err := tx.Tree("other")
+						if err != nil {
+							return err
+						}
+						for i := 0; i < 128 && tx.w.MaxAllocEpoch(donorLeaf, 1) < 2; i++ {
+							if err := oh.Put(fmt.Appendf(nil, "other-k-%04d", i), bytes.Repeat([]byte{'O'}, 512)); err != nil {
+								return err
+							}
+						}
+						if got := tx.w.MaxAllocEpoch(donorLeaf, 1); got != 2 {
+							return fmt.Errorf("donorLeaf=%d was not reused from RPL (epoch=%d)", donorLeaf, got)
+						}
+						if val, verr := c.Value(); !errors.Is(verr, ErrCorrupt) || val != nil {
+							return fmt.Errorf("retained write-tx Cursor.Value() after sibling RPL reuse = (%q, %v), want ErrCorrupt", val, verr)
+						}
+						c2 := vh.Cursor()
+						if c2.First() || !errors.Is(c2.Err(), ErrCorrupt) {
+							return fmt.Errorf("fresh write-tx Cursor.First() after sibling RPL reuse = %v, want ErrCorrupt", c2.Err())
+						}
+						return c2.Err()
+					})
+					if !errors.Is(uerr, ErrCorrupt) || !strings.Contains(uerr.Error(), "committed frame references uncommitted writable unit") {
+						t.Fatalf("retained cursor Update err = %v, want ErrCorrupt(committed frame references uncommitted writable unit)", uerr)
+					}
+					assertOtherEmpty()
+					return
+				}
+
+				if arm == "multi-closure-rollback" || arm == "multi-closure-drop-rollback" {
+					errAbortC2 := errors.New("intentional C2 rollback")
+					var c1Err, c2Err, c3Err error
+					runCoBatched(t, db2, []func() error{
+						func() error {
+							c1Err = db2.Update(context.Background(), func(tx *Tx) error {
+								vh, err := tx.Tree("victim")
+								if err != nil {
+									return err
+								}
+								if ok, err := vh.Delete([]byte("z/only")); err != nil || !ok {
+									return fmt.Errorf("Delete(z/only)=(%v, %v)", ok, err)
+								}
+								if vh.t.Root() != donorLeaf || vh.t.RootMaxEpoch() != 0 {
+									return fmt.Errorf("unexpected collapsed state: root=%d want=%d epoch=%d",
+										vh.t.Root(), donorLeaf, vh.t.RootMaxEpoch())
+								}
+								// Pull donorLeaf from the RPL inside C1 itself so after C2's
+								// RollbackTo unfreezes the first savepoint, Writable(donorLeaf) != nil
+								// holds when tx.restore runs — requiring tx.restore to pass s.epochs[i]==0!
+								oh, err := tx.Tree("other")
+								if err != nil {
+									return err
+								}
+								for i := 0; i < 128 && tx.w.MaxAllocEpoch(donorLeaf, 1) < 2; i++ {
+									if err := oh.Put(fmt.Appendf(nil, "other-k-%04d", i), bytes.Repeat([]byte{'O'}, 512)); err != nil {
+										return err
+									}
+								}
+								if got := tx.w.MaxAllocEpoch(donorLeaf, 1); got != 2 {
+									return fmt.Errorf("donorLeaf=%d was not reused in C1 (epoch=%d)", donorLeaf, got)
+								}
+								return nil
+							})
+							return nil
+						},
+						func() error {
+							c2Err = db2.Update(context.Background(), func(tx *Tx) error {
+								if arm == "multi-closure-drop-rollback" {
+									if _, err := tx.DropTreeLenient("victim"); err != nil {
+										return err
+									}
+								} else {
+									sh, err := tx.Tree("scratch")
+									if err != nil {
+										return err
+									}
+									if err := sh.Put([]byte("temp"), []byte("discard")); err != nil {
+										return err
+									}
+								}
+								return errAbortC2
+							})
+							return nil
+						},
+						func() error {
+							c3Err = db2.Update(context.Background(), func(tx *Tx) error {
+								vhAfter, err := tx.Tree("victim")
+								if err != nil {
+									return err
+								}
+								if vhAfter.t.RootMaxEpoch() != 0 {
+									return fmt.Errorf("tx.restore inflated victim RootMaxEpoch to %d, want 0", vhAfter.t.RootMaxEpoch())
+								}
+								if _, _, gerr := vhAfter.Get([]byte("other-k-0000")); !errors.Is(gerr, ErrCorrupt) {
+									return fmt.Errorf("Get on reused root = %v, want ErrCorrupt", gerr)
+								}
+								_, err = vhAfter.Delete([]byte("other-k-0000"))
+								return err
+							})
+							return nil
+						},
+					})
+					if c1Err != nil {
+						t.Fatalf("clean C1 err = %v, want nil", c1Err)
+					}
+					if !errors.Is(c2Err, errAbortC2) {
+						t.Fatalf("C2 err = %v, want errAbortC2", c2Err)
+					}
+					if !errors.Is(c3Err, ErrCorrupt) || !strings.Contains(c3Err.Error(), "committed frame references uncommitted writable unit") {
+						t.Fatalf("C3 err = %v, want ErrCorrupt(committed frame references uncommitted writable unit)", c3Err)
+					}
+					if err := db2.View(func(tx *Tx) error {
+						oh, err := tx.Tree("other")
+						if err != nil {
+							return err
+						}
+						got, ok, err := oh.Get([]byte("other-k-0000"))
+						if err != nil || !ok || !bytes.Equal(got, bytes.Repeat([]byte{'O'}, 512)) {
+							return fmt.Errorf("other-k-0000 after C1 commit = (len=%d, %v, %v)", len(got), ok, err)
+						}
+						return nil
+					}); err != nil {
+						t.Fatal(err)
+					}
+					return
+				}
+
+				uerr := db2.Update(context.Background(), func(tx *Tx) error {
+					vh, err := tx.Tree("victim")
+					if err != nil {
+						return err
+					}
+					if ok, err := vh.Delete([]byte("z/only")); err != nil || !ok {
+						return fmt.Errorf("Delete(z/only)=(%v, %v)", ok, err)
+					}
+					if vh.t.Root() != donorLeaf || vh.t.RootMaxEpoch() != 0 {
+						return fmt.Errorf("unexpected collapsed state: root=%d want=%d epoch=%d",
+							vh.t.Root(), donorLeaf, vh.t.RootMaxEpoch())
+					}
+
+					oh, err := tx.Tree("other")
+					if err != nil {
+						return err
+					}
+					for i := 0; i < 128 && tx.w.MaxAllocEpoch(donorLeaf, 1) < 2; i++ {
+						if err := oh.Put(fmt.Appendf(nil, "other-k-%04d", i), bytes.Repeat([]byte{'O'}, 512)); err != nil {
+							return err
+						}
+					}
+					if got := tx.w.MaxAllocEpoch(donorLeaf, 1); got != 2 {
+						return fmt.Errorf("donorLeaf=%d was not reused from RPL (epoch=%d)", donorLeaf, got)
+					}
+
+					vh2, err := tx.Tree("victim")
+					if err != nil {
+						return err
+					}
+					if _, _, gerr := vh2.Get([]byte("other-k-0000")); !errors.Is(gerr, ErrCorrupt) {
+						return fmt.Errorf("Get on Epoch-2 collided root = %v, want ErrCorrupt", gerr)
+					}
+					_, err = vh2.Delete([]byte("other-k-0000"))
+					return err
+				})
+				if !errors.Is(uerr, ErrCorrupt) || !strings.Contains(uerr.Error(), "committed frame references uncommitted writable unit") {
+					t.Fatalf("Update err = %v, want ErrCorrupt(committed frame references uncommitted writable unit)", uerr)
+				}
+				assertOtherEmpty()
+			})
+		}
+
+		// First-savepoint unfreeze rollback: C1 creates/mutates "healthy" (Epoch-2 writable root R1),
+		// C2 mutates "scratch" and aborts -> RollbackTo unfreezes R1 and tx.restore restores RootMaxEpoch==2
+		// (captured by tx.snap() BEFORE tx.freezeOpenEpochs()!), and C3 mutates R1 in place and commits!
+		t.Run(mode.name+"/first-savepoint-unfreeze-rollback", func(t *testing.T) {
+			db, _ := openTemp(t, mode.opt)
+			if err := db.Update(context.Background(), func(tx *Tx) error {
+				if _, err := tx.CreateTree("healthy", TreeConfig{}); err != nil {
+					return err
+				}
+				_, err := tx.CreateTree("scratch", TreeConfig{})
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			errAbortC2 := errors.New("abort C2")
+			var r1, r3 node.UnitID
+			var c3StartEpoch uint8
+			var c1Err, c2Err, c3Err error
+			runCoBatched(t, db, []func() error{
+				func() error {
+					c1Err = db.Update(context.Background(), func(tx *Tx) error {
+						h, err := tx.Tree("healthy")
+						if err != nil {
+							return err
+						}
+						if err := h.Put([]byte("k1"), []byte("v1")); err != nil {
+							return err
+						}
+						r1 = h.t.Root()
+						return nil
+					})
+					return nil
+				},
+				func() error {
+					c2Err = db.Update(context.Background(), func(tx *Tx) error {
+						h, err := tx.Tree("healthy")
+						if err != nil {
+							return err
+						}
+						if h.t.RootMaxEpoch() != 1 {
+							return fmt.Errorf("expected C2 entry to freeze C1 root to Epoch 1, got %d", h.t.RootMaxEpoch())
+						}
+						s, err := tx.Tree("scratch")
+						if err != nil {
+							return err
+						}
+						if err := s.Put([]byte("drop"), []byte("me")); err != nil {
+							return err
+						}
+						return errAbortC2
+					})
+					return nil
+				},
+				func() error {
+					c3Err = db.Update(context.Background(), func(tx *Tx) error {
+						// Note: at C3 entry, runBatch called SaveInto(&saveSP) + freezeOpenEpochs()
+						// AFTER C2 rolled back, so before C3's own SaveInto, C2's tx.restore had restored
+						// healthy's epoch to 2 (and C3's own SaveInto then cleanly froze R1 to Epoch 1!).
+						h, err := tx.Tree("healthy")
+						if err != nil {
+							return err
+						}
+						c3StartEpoch = h.t.RootMaxEpoch()
+						if err := h.Put([]byte("k3"), []byte("v3")); err != nil {
+							return err
+						}
+						r3 = h.t.Root()
+						return nil
+					})
+					return nil
+				},
+			})
+			if c1Err != nil || !errors.Is(c2Err, errAbortC2) || c3Err != nil {
+				t.Fatalf("errs = (%v, %v, %v)", c1Err, c2Err, c3Err)
+			}
+			if c3StartEpoch != 1 || r3 == 0 || r3 == r1 {
+				t.Fatalf("expected C3 entry to re-freeze unfrozen R1=%d to Epoch 1 and shadow to r3=%d (c3StartEpoch=%d)", r1, r3, c3StartEpoch)
+			}
+			// Now test a 2-closure batch [C1 creates a tree + mutates healthy, C2 fails]:
+			// when C2 rolls back as the LAST closure in the batch, RollbackTo sets savedAllocLen=0
+			// (returning C1's dirty registry root to Epoch 2), so tx.snap() MUST have captured
+			// regEpoch=2 BEFORE tx.freezeOpenEpochs() or flushRegistry() would reject regState with ErrCorrupt!
+			var c1bErr error
+			runCoBatched(t, db, []func() error{
+				func() error {
+					c1bErr = db.Update(context.Background(), func(tx *Tx) error {
+						dtr, err := tx.CreateTree("dyn_c1", TreeConfig{})
+						if err != nil {
+							return err
+						}
+						if err := dtr.Put([]byte("dk"), []byte("dv")); err != nil {
+							return err
+						}
+						h, err := tx.Tree("healthy")
+						if err != nil {
+							return err
+						}
+						return h.Put([]byte("k4"), []byte("v4"))
+					})
+					return nil
+				},
+				func() error {
+					_ = db.Update(context.Background(), func(tx *Tx) error {
+						s, err := tx.Tree("scratch")
+						if err != nil {
+							return err
+						}
+						_ = s.Put([]byte("x"), []byte("y"))
+						return errAbortC2
+					})
+					return nil
+				},
+			})
+			if c1bErr != nil {
+				t.Fatalf("C1 commit after C2 rollback failed (unfreeze bug!): %v", c1bErr)
+			}
+			assertScrubClean(t, db)
+		})
+	}
+
+	t.Run("non-collapsing-savepoint-freeze-isolation", func(t *testing.T) {
+		path := t.TempDir() + "/freeze-epoch.pando"
+		db, err := Create(path, Options{}, func(tx *Tx) error {
+			pad, err := tx.CreateTree("pad", TreeConfig{})
+			if err != nil {
+				return err
+			}
+			for i := 0; i < 60; i++ {
+				if err := pad.Put(fmt.Appendf(nil, "p/%04d", i), bytes.Repeat([]byte{'p'}, 200)); err != nil {
+					return err
+				}
+			}
+			victim, err := tx.CreateTree("victim", TreeConfig{})
+			if err != nil {
+				return err
+			}
+			for i := 0; i < 25; i++ {
+				if err := victim.Put(fmt.Appendf(nil, "a/%04d", i), bytes.Repeat([]byte{'a'}, 120)); err != nil {
+					return err
+				}
+			}
+			if err := victim.Put([]byte("z/1"), bytes.Repeat([]byte{'z'}, 900)); err != nil {
+				return err
+			}
+			if err := victim.Put([]byte("z/2"), bytes.Repeat([]byte{'z'}, 900)); err != nil {
+				return err
+			}
+			if _, err := tx.CreateTree("other", TreeConfig{}); err != nil {
+				return err
+			}
+			donor, err := tx.CreateTree("donor", TreeConfig{})
+			if err != nil {
+				return err
+			}
+			if err := donor.Put([]byte("a/0"), []byte("donor-val")); err != nil {
+				return err
+			}
+			tail, err := tx.CreateTree("z_tail", TreeConfig{})
+			if err != nil {
+				return err
+			}
+			return tail.Put([]byte("t"), []byte("pin"))
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		var donorLeaf, victimRoot node.UnitID
+		var vcfg node.Config
+		if err := db.View(func(tx *Tx) error {
+			dh, err := tx.Tree("donor")
+			if err != nil {
+				return err
+			}
+			vh, err := tx.Tree("victim")
+			if err != nil {
+				return err
+			}
+			donorLeaf = dh.t.Root()
+			victimRoot = vh.t.Root()
+			vcfg = vh.ent.cfg
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Update(context.Background(), func(tx *Tx) error {
+			if err := tx.DropTree("pad"); err != nil {
+				return err
+			}
+			return tx.DropTree("donor")
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		mutateDiskFrame(t, path, Options{}, victimRoot, 1, func(plain []byte) {
+			(node.BranchPlain{}).SetChild(&vcfg, plain, -1, donorLeaf)
+		})
+
+		db2, err := Open(path, Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db2.Close()
+
+		var c0Err, c1Err error
+		runCoBatched(t, db2, []func() error{
+			func() error {
+				c0Err = db2.Update(context.Background(), func(tx *Tx) error {
+					vh, err := tx.Tree("victim")
+					if err != nil {
+						return err
+					}
+					ok, err := vh.Delete([]byte("z/1"))
+					if err != nil || !ok {
+						return fmt.Errorf("Delete(z/1)=(%v, %v)", ok, err)
+					}
+					for i := 0; i < 2; i++ {
+						if _, _, gerr := vh.Get([]byte("a/0")); gerr != nil {
+							return gerr
+						}
+					}
+					return nil
+				})
+				return nil
+			},
+			func() error {
+				c1Err = db2.Update(context.Background(), func(tx *Tx) error {
+					oh, err := tx.Tree("other")
+					if err != nil {
+						return err
+					}
+					for i := 0; i < 128 && tx.w.MaxAllocEpoch(donorLeaf, 1) < 2; i++ {
+						if err := oh.Put(fmt.Appendf(nil, "other-k-%04d", i), bytes.Repeat([]byte{'O'}, 512)); err != nil {
+							return err
+						}
+					}
+					if got := tx.w.MaxAllocEpoch(donorLeaf, 1); got != 2 {
+						return fmt.Errorf("donorLeaf=%d not reused in C1 (epoch=%d)", donorLeaf, got)
+					}
+					vh, err := tx.Tree("victim")
+					if err != nil {
+						return err
+					}
+					if vh.t.RootMaxEpoch() != 1 {
+						return fmt.Errorf("expected SaveInto + freezeOpenEpochs to clamp victim RootMaxEpoch to 1, got %d", vh.t.RootMaxEpoch())
+					}
+					if _, _, gerr := vh.Get([]byte("a/0")); !errors.Is(gerr, ErrCorrupt) {
+						return fmt.Errorf("C1 Get(a/0) on Epoch-1 branch referencing Epoch-2 donorLeaf = %v, want ErrCorrupt", gerr)
+					}
+					return vh.Put([]byte("a/clobber"), []byte("x"))
+				})
+				return nil
+			},
+		})
+		if c0Err != nil {
+			t.Fatalf("clean C0 err = %v, want nil", c0Err)
+		}
+		if !errors.Is(c1Err, ErrCorrupt) || !strings.Contains(c1Err.Error(), "committed frame references uncommitted writable unit") {
+			t.Fatalf("C1 err = %v, want ErrCorrupt(committed frame references uncommitted writable unit)", c1Err)
+		}
+		if err := db2.View(func(tx *Tx) error {
+			oh, err := tx.Tree("other")
+			if err != nil {
+				return err
+			}
+			c := oh.Cursor()
+			if c.First() {
+				return fmt.Errorf("aborted C1 leaked key %q into other", c.Key())
+			}
+			return c.Err()
+		}); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+// TestScopedParallelRegistryEpochIsolation verifies that parallel UpdateScoped
+// isolates the committed registry (Epoch 0) from uncommitted shard allocations
+// across both reachable surfaces:
+//  1. Path A (worker tx.reg() during runShardGroup): ShardCommittedReader and
+//     tx.regState.ClearHint() reject both active (Epoch 2) and savepoint-frozen
+//     (Epoch 1) shard-dirty units referenced by a corrupt committed registry
+//     branch — including when a 3-level leaf routing fence was armed prior to
+//     RPL reuse — failing closed with ErrCorrupt without leaking user keys into
+//     Trees/CreateTree/Tree or poisoning db.cat.
+//  2. Path B (applyParallel cross-shard Fold before foldInto): folding every
+//     shard into db.p before any group replays registry intents ensures
+//     leader.reg() rejects cross-shard RPL collisions with ErrCorrupt and
+//     aborts the batch cleanly without retiring another group's live unit.
+func TestScopedParallelRegistryEpochIsolation(t *testing.T) {
+	encKey := bytes.Repeat([]byte{0x6B}, 32)
+	spoofedRegRec := tree.EncodeRegRecord(tree.RegRecord{
+		Root:        0,
+		GroupTarget: 16,
+		LeafType:    node.PageLeafInterleaved,
+		BranchType:  node.PageBranchPlain,
+	})
+
+	for _, mode := range []struct {
+		name string
+		opt  Options
+	}{
+		{"plain", Options{NoChecksums: true}},
+		{"checksums", Options{}},
+		{"encrypted", Options{EncryptionKey: encKey}},
+	} {
+		// Path A1: 2-level registry with rightmost leaf child corrupted to donorLeaf (U).
+		// Worker "a" warms tx.reg() first, pulls U from RPL by inserting a spoofed
+		// RegRecord-shaped entry, and verifies Trees, Tree("z_spoofed_tree"),
+		// Tree("z_uncached"), and CreateTree all fail closed with ErrCorrupt
+		// without poisoning db.cat, while disjoint sibling "b" commits.
+		t.Run(mode.name+"/path-a-worker-reg-epoch2", func(t *testing.T) {
+			path := t.TempDir() + "/scoped-reg-a2.pando"
+			db, err := Create(path, mode.opt, func(tx *Tx) error {
+				if _, err := tx.CreateTree("a", TreeConfig{}); err != nil {
+					return err
+				}
+				b, err := tx.CreateTree("b", TreeConfig{})
+				if err != nil {
+					return err
+				}
+				if err := b.Put([]byte("k0"), []byte("orig-b")); err != nil {
+					return err
+				}
+				for i := 0; i < 160; i++ {
+					tname := fmt.Sprintf("m-pad-%04d-%s", i, strings.Repeat("x", 32))
+					if _, err := tx.CreateTree(tname, TreeConfig{}); err != nil {
+						return err
+					}
+				}
+				donor, err := tx.CreateTree("donor", TreeConfig{})
+				if err != nil {
+					return err
+				}
+				if err := donor.Put([]byte("z_donor_seed"), spoofedRegRec); err != nil {
+					return err
+				}
+				tail, err := tx.CreateTree("z_tail", TreeConfig{})
+				if err != nil {
+					return err
+				}
+				return tail.Put([]byte("t"), []byte("pin"))
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			var donorLeaf, regRoot node.UnitID
+			var regCfg node.Config
+			if err := db.View(func(tx *Tx) error {
+				dh, err := tx.Tree("donor")
+				if err != nil {
+					return err
+				}
+				donorLeaf = dh.t.Root()
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Update(context.Background(), func(tx *Tx) error {
+				return tx.DropTree("donor")
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.View(func(tx *Tx) error {
+				regRoot = tx.reg().Root()
+				regCfg = db.regCfg
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			mutateDiskFrame(t, path, mode.opt, regRoot, 1, func(plain []byte) {
+				sc := (node.BranchPlain{}).SepCount(&regCfg, plain)
+				if plain[0] != node.PageBranchPlain || sc < 1 {
+					t.Fatalf("expected multi-leaf BranchPlain registry root, got type=%#x seps=%d", plain[0], sc)
+				}
+				(node.BranchPlain{}).SetChild(&regCfg, plain, sc-1, donorLeaf)
+			})
+
+			db2, err := Open(path, mode.opt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db2.Close()
+
+			aAllocated := make(chan struct{})
+			var errA, errB error
+			par := runCoScoped(t, db2, []func() error{
+				func() error {
+					errA = db2.UpdateScoped(context.Background(), []string{"a", "z_spoofed_tree", "z_new_tree"}, func(tx *Tx) error {
+						defer close(aAllocated)
+						if !tx.deferRegistry {
+							return fmt.Errorf("expected parallel grouped UpdateScoped (deferRegistry=true)")
+						}
+						// Arm tx.reg() and its leaf hint BEFORE pulling donorLeaf from RPL.
+						for _, probe := range []string{"z_pre_miss_1", "z_pre_miss_2"} {
+							if _, perr := tx.Tree(probe); !errors.Is(perr, ErrTreeNotFound) {
+								return fmt.Errorf("pre-alloc Tree(%q) = %v, want ErrTreeNotFound", probe, perr)
+							}
+						}
+						trA, err := tx.Tree("a")
+						if err != nil {
+							return err
+						}
+						for i := 0; i < 128 && tx.w.MaxAllocEpoch(donorLeaf, 1) < 2; i++ {
+							k := fmt.Sprintf("z_spoof_%04d_%s", i, strings.Repeat("s", 380))
+							if err := trA.Put([]byte(k), spoofedRegRec); err != nil {
+								return err
+							}
+						}
+						if got := tx.w.MaxAllocEpoch(donorLeaf, 1); got != 2 {
+							return fmt.Errorf("donorLeaf=%d not allocated by shard a (epoch=%d)", donorLeaf, got)
+						}
+						// Append "z_spoofed_tree" (> all "z_spoof_XXXX...") directly onto the newly
+						// allocated rightmost leaf donorLeaf so donorLeaf itself holds "z_spoofed_tree"!
+						if err := trA.Put([]byte("z_spoofed_tree"), spoofedRegRec); err != nil {
+							return err
+						}
+
+						if names, terr := tx.Trees(nil, nil); !errors.Is(terr, ErrCorrupt) {
+							return fmt.Errorf("Trees(nil,nil) = (%v, %v), want ErrCorrupt", names, terr)
+						}
+						if _, terr := tx.Tree("z_spoofed_tree"); !errors.Is(terr, ErrCorrupt) {
+							return fmt.Errorf("Tree(z_spoofed_tree) = %v, want ErrCorrupt", terr)
+						}
+						if _, terr := tx.Tree("z_uncached"); !errors.Is(terr, ErrCorrupt) {
+							return fmt.Errorf("Tree(z_uncached) = %v, want ErrCorrupt", terr)
+						}
+						if _, cerr := tx.CreateTree("z_spoofed_tree", TreeConfig{}); !errors.Is(cerr, ErrCorrupt) {
+							return fmt.Errorf("CreateTree(z_spoofed_tree) = %v, want ErrCorrupt (never ErrTreeExists)", cerr)
+						}
+						if _, cerr := tx.CreateTree("z_new_tree", TreeConfig{}); !errors.Is(cerr, ErrCorrupt) {
+							return fmt.Errorf("CreateTree(z_new_tree) = %v, want ErrCorrupt", cerr)
+						}
+						// Swallow CreateTree's ErrCorrupt to verify tx poison forces rollback.
+						return nil
+					})
+					return nil
+				},
+				func() error {
+					errB = db2.UpdateScoped(context.Background(), []string{"b"}, func(tx *Tx) error {
+						if tx.deferRegistry {
+							<-aAllocated
+						}
+						trB, err := tx.Tree("b")
+						if err != nil {
+							return err
+						}
+						return trB.Put([]byte("k1"), []byte("committed-b"))
+					})
+					return nil
+				},
+			})
+			if !par {
+				t.Fatal("expected parallel UpdateScoped batch")
+			}
+			if !errors.Is(errA, ErrCorrupt) || !strings.Contains(errA.Error(), "rolled back") {
+				t.Fatalf("errA = %v, want rolled-back ErrCorrupt", errA)
+			}
+			if errB != nil {
+				t.Fatalf("disjoint sibling errB = %v, want nil", errB)
+			}
+
+			// Verify db2.cat was never poisoned with "z_spoofed_tree", "a" rolled back, and "b" committed.
+			if cat := db2.cat.Load(); cat != nil && cat.lookup("z_spoofed_tree") != nil {
+				t.Fatal("db2.cat was poisoned with uncommitted user key z_spoofed_tree")
+			}
+			if err := db2.View(func(tx *Tx) error {
+				trA, err := tx.Tree("a")
+				if err != nil {
+					return err
+				}
+				if c := trA.Cursor(); c.First() {
+					return fmt.Errorf("rolled-back tree a leaked key %q", c.Key())
+				}
+				trB, err := tx.Tree("b")
+				if err != nil {
+					return err
+				}
+				v, ok, err := trB.Get([]byte("k1"))
+				if err != nil || !ok || string(v) != "committed-b" {
+					return fmt.Errorf("b.Get(k1) = (%q, %v, %v), want committed-b", v, ok, err)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		})
+
+		// Path A2: 3-level registry with rightmost level-1 interior branch copied into
+		// donorUnit (U) and referenced by regRoot. Exercises both:
+		//  (i)  3-level routing-fence hint armed on cleanLeaf BEFORE U is allocated
+		//       (requiring tx.regState.ClearHint() to defeat hintProbe bypass!), and
+		//  (ii) 2-closure shard group [C1_alloc_U, C2_reg_lookup] where SaveInto freezes
+		//       U to Epoch 1 in Shard.dirty before C2 accesses tx.reg().
+		t.Run(mode.name+"/path-a-3level-hint-and-epoch1-group", func(t *testing.T) {
+			path := t.TempDir() + "/scoped-reg-a3.pando"
+			padPrefix := strings.Repeat("p", 600)
+			db, err := Create(path, mode.opt, func(tx *Tx) error {
+				if _, err := tx.CreateTree("a", TreeConfig{}); err != nil {
+					return err
+				}
+				b, err := tx.CreateTree("b", TreeConfig{})
+				if err != nil {
+					return err
+				}
+				if err := b.Put([]byte("k0"), []byte("orig-b")); err != nil {
+					return err
+				}
+				for i := 0; i < 640; i++ {
+					tname := fmt.Sprintf("m-%s-%04d", padPrefix, i)
+					if _, err := tx.CreateTree(tname, TreeConfig{}); err != nil {
+						return err
+					}
+				}
+				realZ, err := tx.CreateTree("z_real_tree", TreeConfig{})
+				if err != nil {
+					return err
+				}
+				if err := realZ.Put([]byte("rk"), []byte("rv")); err != nil {
+					return err
+				}
+				donor, err := tx.CreateTree("donor", TreeConfig{})
+				if err != nil {
+					return err
+				}
+				if err := donor.Put([]byte("d"), []byte("v")); err != nil {
+					return err
+				}
+				tail, err := tx.CreateTree("z_tail", TreeConfig{})
+				if err != nil {
+					return err
+				}
+				return tail.Put([]byte("t"), []byte("pin"))
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			var donorUnit, regRoot, rightBranch node.UnitID
+			var regCfg node.Config
+			if err := db.View(func(tx *Tx) error {
+				dh, err := tx.Tree("donor")
+				if err != nil {
+					return err
+				}
+				donorUnit = dh.t.Root()
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Update(context.Background(), func(tx *Tx) error {
+				return tx.DropTree("donor")
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.View(func(tx *Tx) error {
+				regRoot = tx.reg().Root()
+				regCfg = db.regCfg
+				rb := tx.r.Run(regRoot, 1)
+				if node.TypeOf(rb) != node.PageBranchPlain {
+					return fmt.Errorf("expected BranchPlain regRoot, got %#x", node.TypeOf(rb))
+				}
+				kids, err := (node.BranchPlain{}).AppendChildren(&regCfg, rb, nil)
+				if err != nil {
+					return err
+				}
+				rightBranch = kids[len(kids)-1]
+				cb := tx.r.Run(rightBranch, 1)
+				if node.TypeOf(cb) != node.PageBranchPlain {
+					return fmt.Errorf("expected height >= 3 registry (level-1 BranchPlain), got %#x", node.TypeOf(cb))
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			var rightBranchPlain []byte
+			mutateDiskFrame(t, path, mode.opt, rightBranch, 1, func(plain []byte) {
+				rightBranchPlain = append([]byte(nil), plain...)
+			})
+			mutateDiskFrame(t, path, mode.opt, donorUnit, 1, func(plain []byte) {
+				copy(plain, rightBranchPlain)
+			})
+			mutateDiskFrame(t, path, mode.opt, regRoot, 1, func(plain []byte) {
+				sc := (node.BranchPlain{}).SepCount(&regCfg, plain)
+				(node.BranchPlain{}).SetChild(&regCfg, plain, sc-1, donorUnit)
+			})
+
+			db2, err := Open(path, mode.opt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db2.Close()
+
+			// (i) 3-level cached leaf routing fence armed BEFORE allocating donorUnit,
+			// with a read-only sibling group on "b" so the aborted batch keeps donorUnit
+			// at RPL head for sub-arm (ii) below.
+			var hintErrA, hintErrB error
+			par1 := runCoScoped(t, db2, []func() error{
+				func() error {
+					hintErrA = db2.UpdateScoped(context.Background(), []string{"a", "z_probe_new"}, func(tx *Tx) error {
+						if !tx.deferRegistry {
+							return fmt.Errorf("expected parallel grouped UpdateScoped")
+						}
+						// Open "a" FIRST so opening "a" does not clobber the 3-level registry hint
+						// that we arm on cleanLeaf immediately below!
+						trA, err := tx.Tree("a")
+						if err != nil {
+							return err
+						}
+						// Arm hintStack = [regRoot, donorUnit], hintID = cleanLeaf, and materialize
+						// loadHintFence() over cleanLeaf's [lo, +inf) interval before reusing donorUnit!
+						for _, probe := range []string{"z_probe_miss_1", "z_probe_miss_2"} {
+							if _, perr := tx.Tree(probe); !errors.Is(perr, ErrTreeNotFound) {
+								return fmt.Errorf("pre-alloc 3-level Tree(%q) = %v, want ErrTreeNotFound", probe, perr)
+							}
+						}
+						for i := 0; i < 160 && tx.w.MaxAllocEpoch(donorUnit, 1) < 2; i++ {
+							k := fmt.Sprintf("z_spoof_%04d_%s", i, strings.Repeat("s", 380))
+							if err := trA.Put([]byte(k), spoofedRegRec); err != nil {
+								return err
+							}
+						}
+						if got := tx.w.MaxAllocEpoch(donorUnit, 1); got != 2 {
+							return fmt.Errorf("donorUnit=%d not pulled in hint arm (epoch=%d)", donorUnit, got)
+						}
+						if _, terr := tx.Tree("z_real_tree"); !errors.Is(terr, ErrCorrupt) {
+							return fmt.Errorf("3-level hinted Tree(z_real_tree) = %v, want ErrCorrupt", terr)
+						}
+						if _, terr := tx.Tree("z_probe_miss_3"); !errors.Is(terr, ErrCorrupt) {
+							return fmt.Errorf("3-level hinted Tree(z_probe_miss_3) = %v, want ErrCorrupt", terr)
+						}
+						if _, terr := tx.Trees([]byte("z_"), nil); !errors.Is(terr, ErrCorrupt) {
+							return fmt.Errorf("3-level Trees(z_, nil) = %v, want ErrCorrupt", terr)
+						}
+						_, cerr := tx.CreateTree("z_probe_new", TreeConfig{})
+						return cerr
+					})
+					return nil
+				},
+				func() error {
+					hintErrB = db2.UpdateScoped(context.Background(), []string{"b"}, func(tx *Tx) error {
+						trB, err := tx.Tree("b")
+						if err != nil {
+							return err
+						}
+						_, _, err = trB.Get([]byte("k0"))
+						return err
+					})
+					return nil
+				},
+			})
+			if !par1 || !errors.Is(hintErrA, ErrCorrupt) || hintErrB != nil {
+				t.Fatalf("3-level hint arm: par=%v errA=%v errB=%v", par1, hintErrA, hintErrB)
+			}
+			if cat := db2.cat.Load(); cat != nil && cat.lookup("z_real_tree") != nil {
+				t.Fatal("db2.cat cached z_real_tree across dirty interior branch donorUnit")
+			}
+
+			// (ii) 2-closure shard group [C1_alloc_U, C2_reg_lookup] on scope "a"
+			// co-batched with "b": C1 allocates donorUnit into shard state, SaveInto
+			// freezes donorUnit to Epoch 1 in Shard.dirty, C2 verifies ShardCommittedReader
+			// rejects Epoch-1 frozen Shard.dirty on every registry verb and rolls back C2,
+			// and applyParallel's fold then also refuses C1's survivor collision on regRoot.
+			c1Done := make(chan struct{})
+			var c2ChecksOK bool
+			var c1Err, c2Err, c3Err error
+			par2 := runCoScoped(t, db2, []func() error{
+				func() error {
+					c1Err = db2.UpdateScoped(context.Background(), []string{"a"}, func(tx *Tx) error {
+						defer close(c1Done)
+						trA, err := tx.Tree("a")
+						if err != nil {
+							return err
+						}
+						for i := 0; i < 160 && tx.w.MaxAllocEpoch(donorUnit, 1) < 2; i++ {
+							if err := trA.Put(fmt.Appendf(nil, "c1-k-%04d", i), bytes.Repeat([]byte{'C'}, 512)); err != nil {
+								return err
+							}
+						}
+						if got := tx.w.MaxAllocEpoch(donorUnit, 1); got != 2 {
+							return fmt.Errorf("C1 donorUnit=%d epoch=%d, want 2", donorUnit, got)
+						}
+						return nil
+					})
+					return nil
+				},
+				func() error {
+					c2Err = db2.UpdateScoped(context.Background(), []string{"a", "z_c2_new"}, func(tx *Tx) error {
+						if !tx.deferRegistry {
+							return fmt.Errorf("expected C2 in parallel shard group")
+						}
+						if got := tx.w.MaxAllocEpoch(donorUnit, 1); got != 1 {
+							return fmt.Errorf("C2 frozen donorUnit=%d epoch=%d, want 1", donorUnit, got)
+						}
+						if _, terr := tx.Tree("z_real_tree"); !errors.Is(terr, ErrCorrupt) {
+							return fmt.Errorf("C2 Epoch-1 Tree(z_real_tree) = %v, want ErrCorrupt", terr)
+						}
+						if _, terr := tx.Tree("z_uncached"); !errors.Is(terr, ErrCorrupt) {
+							return fmt.Errorf("C2 Epoch-1 Tree(z_uncached) = %v, want ErrCorrupt", terr)
+						}
+						if _, terr := tx.Trees([]byte("z_"), nil); !errors.Is(terr, ErrCorrupt) {
+							return fmt.Errorf("C2 Epoch-1 Trees = %v, want ErrCorrupt", terr)
+						}
+						if _, cerr := tx.CreateTree("z_c2_new", TreeConfig{}); !errors.Is(cerr, ErrCorrupt) {
+							return fmt.Errorf("C2 Epoch-1 CreateTree = %v, want ErrCorrupt", cerr)
+						}
+						c2ChecksOK = true
+						return nil // swallow to verify poison rollback of C2!
+					})
+					return nil
+				},
+				func() error {
+					c3Err = db2.UpdateScoped(context.Background(), []string{"b"}, func(tx *Tx) error {
+						if tx.deferRegistry {
+							<-c1Done
+						}
+						trB, err := tx.Tree("b")
+						if err != nil {
+							return err
+						}
+						return trB.Put([]byte("k2"), []byte("c3-v"))
+					})
+					return nil
+				},
+			})
+			if !par2 || !c2ChecksOK {
+				t.Fatalf("2-closure Epoch-1 arm did not complete C2 checks: par=%v c2ChecksOK=%v c1=%v c2=%v c3=%v", par2, c2ChecksOK, c1Err, c2Err, c3Err)
+			}
+			if !errors.Is(c2Err, ErrCorrupt) || !strings.Contains(c2Err.Error(), "rolled back") {
+				t.Fatalf("c2Err = %v, want rolled-back ShardCommittedReader ErrCorrupt", c2Err)
+			}
+			if !errors.Is(c1Err, ErrCorrupt) || !errors.Is(c3Err, ErrCorrupt) {
+				t.Fatalf("expected batch fold to reject C1's surviving donorUnit collision: c1=%v c3=%v", c1Err, c3Err)
+			}
+			if err := db2.View(func(tx *Tx) error {
+				trA, err := tx.Tree("a")
+				if err != nil {
+					return err
+				}
+				if c := trA.Cursor(); c.First() {
+					return fmt.Errorf("aborted batch leaked key %q into a", c.Key())
+				}
+				trB, err := tx.Tree("b")
+				if err != nil {
+					return err
+				}
+				v, ok, err := trB.Get([]byte("k0"))
+				if err != nil || !ok || string(v) != "orig-b" {
+					return fmt.Errorf("b.Get(k0) = (%q, %v, %v), want orig-b", v, ok, err)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		})
+
+		// Path B: applyParallel cross-shard Fold before foldInto.
+		// Both "z_a" and "b" are pre-cached in db2.cat so neither worker touches
+		// tx.reg() during runShardGroup. Group 1 ("b") allocates donorLeaf (U) as
+		// its new live root while Group 0 ("z_a") allocates a different unit;
+		// folding all shards into db.p before txs[0].foldInto(leader) runs ensures
+		// leader.reg().Put("z_a", ...) rejects U (Epoch 2 > 0) with ErrCorrupt and
+		// aborts the entire batch cleanly without retiring "b"'s unit or advancing Seq.
+		t.Run(mode.name+"/path-b-cross-shard-fold-before-registry-fold", func(t *testing.T) {
+			path := t.TempDir() + "/scoped-reg-b.pando"
+			db, err := Create(path, mode.opt, func(tx *Tx) error {
+				if _, err := tx.CreateTree("b", TreeConfig{}); err != nil {
+					return err
+				}
+				for i := 0; i < 160; i++ {
+					tname := fmt.Sprintf("m-pad-%04d-%s", i, strings.Repeat("x", 32))
+					if _, err := tx.CreateTree(tname, TreeConfig{}); err != nil {
+						return err
+					}
+				}
+				zA, err := tx.CreateTree("z_a", TreeConfig{})
+				if err != nil {
+					return err
+				}
+				if err := zA.Put([]byte("k0"), []byte("orig-a")); err != nil {
+					return err
+				}
+				zARec := zA.ent.rec
+				zARec.Root = zA.t.Root()
+
+				donor, err := tx.CreateTree("donor", TreeConfig{})
+				if err != nil {
+					return err
+				}
+				if err := donor.Put([]byte("z_a"), tree.EncodeRegRecord(zARec)); err != nil {
+					return err
+				}
+				tail, err := tx.CreateTree("z_tail", TreeConfig{})
+				if err != nil {
+					return err
+				}
+				return tail.Put([]byte("t"), []byte("pin"))
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			var donorLeaf, regRoot node.UnitID
+			var regCfg node.Config
+			if err := db.View(func(tx *Tx) error {
+				dh, err := tx.Tree("donor")
+				if err != nil {
+					return err
+				}
+				donorLeaf = dh.t.Root()
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Update(context.Background(), func(tx *Tx) error {
+				return tx.DropTree("donor")
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.View(func(tx *Tx) error {
+				regRoot = tx.reg().Root()
+				regCfg = db.regCfg
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			mutateDiskFrame(t, path, mode.opt, regRoot, 1, func(plain []byte) {
+				sc := (node.BranchPlain{}).SepCount(&regCfg, plain)
+				if plain[0] != node.PageBranchPlain || sc < 1 {
+					t.Fatalf("expected multi-leaf BranchPlain registry root, got type=%#x seps=%d", plain[0], sc)
+				}
+				(node.BranchPlain{}).SetChild(&regCfg, plain, sc-1, donorLeaf)
+			})
+
+			db2, err := Open(path, mode.opt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db2.Close()
+
+			seqBefore := db2.p.Meta().Seq
+			// Warm both "z_a" and "b" into db2.cat so neither worker touches tx.reg()!
+			if err := db2.View(func(tx *Tx) error {
+				trA, err := tx.Tree("z_a")
+				if err != nil {
+					return err
+				}
+				if v, ok, err := trA.Get([]byte("k0")); err != nil || !ok || string(v) != "orig-a" {
+					return fmt.Errorf("warm z_a.Get(k0) = (%q, %v, %v)", v, ok, err)
+				}
+				_, err = tx.Tree("b")
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			bAllocatedU := make(chan struct{})
+			var errA, errB error
+			par := runCoScoped(t, db2, []func() error{
+				func() error {
+					errA = db2.UpdateScoped(context.Background(), []string{"z_a"}, func(tx *Tx) error {
+						if tx.deferRegistry {
+							<-bAllocatedU
+						}
+						trA, err := tx.Tree("z_a")
+						if err != nil {
+							return err
+						}
+						if err := trA.Put([]byte("k1"), []byte("uncommitted-a")); err != nil {
+							return err
+						}
+						if tx.regReady {
+							return fmt.Errorf("worker 0 unexpectedly initialized tx.reg()")
+						}
+						return nil
+					})
+					return nil
+				},
+				func() error {
+					errB = db2.UpdateScoped(context.Background(), []string{"b"}, func(tx *Tx) error {
+						defer close(bAllocatedU)
+						trB, err := tx.Tree("b")
+						if err != nil {
+							return err
+						}
+						for i := 0; i < 128 && tx.w.MaxAllocEpoch(donorLeaf, 1) < 2; i++ {
+							if err := trB.Put(fmt.Appendf(nil, "kb-%04d", i), bytes.Repeat([]byte{'B'}, 512)); err != nil {
+								return err
+							}
+						}
+						if got := tx.w.MaxAllocEpoch(donorLeaf, 1); got != 2 {
+							return fmt.Errorf("worker 1 did not allocate donorLeaf=%d (epoch=%d)", donorLeaf, got)
+						}
+						if tx.regReady {
+							return fmt.Errorf("worker 1 unexpectedly initialized tx.reg()")
+						}
+						return nil
+					})
+					return nil
+				},
+			})
+			if !par {
+				t.Fatal("expected parallel UpdateScoped batch")
+			}
+			for idx, gotErr := range []error{errA, errB} {
+				if !errors.Is(gotErr, ErrCorrupt) || !strings.Contains(gotErr.Error(), "committed frame references uncommitted writable unit") {
+					t.Fatalf("closure %d err = %v, want ErrCorrupt(committed frame references uncommitted writable unit)", idx, gotErr)
+				}
+			}
+			if gotSeq := db2.p.Meta().Seq; gotSeq != seqBefore {
+				t.Fatalf("Seq advanced from %d to %d on aborted parallel fold", seqBefore, gotSeq)
+			}
+
+			// Verify both "z_a" and "b" remain at their pre-batch committed state.
+			if err := db2.View(func(tx *Tx) error {
+				trA, err := tx.Tree("z_a")
+				if err != nil {
+					return err
+				}
+				if v, ok, err := trA.Get([]byte("k0")); err != nil || !ok || string(v) != "orig-a" {
+					return fmt.Errorf("z_a.Get(k0) = (%q, %v, %v)", v, ok, err)
+				}
+				if _, ok, err := trA.Get([]byte("k1")); err != nil || ok {
+					return fmt.Errorf("aborted z_a leaked k1: ok=%v err=%v", ok, err)
+				}
+				trB, err := tx.Tree("b")
+				if err != nil {
+					return err
+				}
+				if c := trB.Cursor(); c.First() {
+					return fmt.Errorf("aborted b leaked key %q", c.Key())
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			// Verify a subsequent single-entry UpdateScoped on "b" (allocating 1 unit
+			// ahead of donorLeaf from the rewound RPL and touching only Ptr0) commits cleanly.
+			if err := db2.UpdateScoped(context.Background(), []string{"b"}, func(tx *Tx) error {
+				trB, err := tx.Tree("b")
+				if err != nil {
+					return err
+				}
+				return trB.Put([]byte("kb-clean"), []byte("ok"))
+			}); err != nil {
+				t.Fatalf("post-abort UpdateScoped(b) failed: %v", err)
+			}
+			if err := db2.View(func(tx *Tx) error {
+				trB, err := tx.Tree("b")
+				if err != nil {
+					return err
+				}
+				v, ok, err := trB.Get([]byte("kb-clean"))
+				if err != nil || !ok || string(v) != "ok" {
+					return fmt.Errorf("b.Get(kb-clean) = (%q, %v, %v), want ok", v, ok, err)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}

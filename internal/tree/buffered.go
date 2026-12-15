@@ -268,6 +268,8 @@ func (t *Tree) enqueueRoot(m node.Msg) error {
 }
 
 func (t *Tree) enqueueRootTop(m node.Msg, callerBorrowed bool) error {
+	ownTrack := t.beginLazyRetireTrack()
+	defer t.endLazyRetireTrack(ownTrack)
 	staged := !callerBorrowed
 	for {
 		// Drain-applied deletes can collapse the tree to a single
@@ -275,7 +277,10 @@ func (t *Tree) enqueueRootTop(m node.Msg, callerBorrowed bool) error {
 		if t.root == 0 {
 			t.dirty = true
 			t.rootMaxEpoch = 2
-			return t.applyMsgPlain(m)
+			if err := t.applyMsgPlain(m); err != nil {
+				return err
+			}
+			return t.checkTC()
 		}
 		origRoot := t.root
 		id, buf, isLeaf, err := t.writableChild(origRoot, t.rootMaxEpoch)
@@ -290,12 +295,18 @@ func (t *Tree) enqueueRootTop(m node.Msg, callerBorrowed bool) error {
 				t.stageTopMsg(&m)
 				staged = true
 			}
-			return t.applyMsgAtLeaf(nil, id, buf, m)
+			if err := t.applyMsgAtLeaf(nil, id, buf, m); err != nil {
+				return err
+			}
+			return t.checkTC()
 		}
 		snap := t.structGen
 		retry, err := t.enqueueWithStage(nil, id, buf, &m, &staged)
-		if err != nil || !retry {
+		if err != nil {
 			return err
+		}
+		if !retry {
+			return t.checkTC()
 		}
 		if snap == t.structGen {
 			return fmt.Errorf("%w: drain retry without structural progress", ErrCorrupt)
@@ -320,6 +331,9 @@ func (t *Tree) enqueue(path []level, id node.UnitID, buf []byte, m node.Msg) (re
 }
 
 func (t *Tree) enqueueWithStage(path []level, id node.UnitID, buf []byte, mp *node.Msg, staged *bool) (retry bool, err error) {
+	if len(path) >= maxDepth {
+		return false, fmt.Errorf("%w: descent exceeded depth %d", ErrCorrupt, maxDepth)
+	}
 	if ok, err := t.bb.AppendMessage(&t.cfg, buf, *mp); err != nil {
 		return false, t.verdict(id, err)
 	} else if ok {
@@ -467,6 +481,9 @@ func (t *Tree) spillHeadAdopt(id node.UnitID, buf []byte, sid node.UnitID, m nod
 				return false, false, err
 			}
 			t.retireNode(sid)
+			if err := t.checkTC(); err != nil {
+				return false, false, err
+			}
 			return true, false, nil
 		}
 	}
@@ -628,7 +645,7 @@ func (t *Tree) adoptChainWalk(owner, head node.UnitID, dst []byte, parentEpoch u
 		if walked >= t.cfg.SpillDepth {
 			return nil, fmt.Errorf("%w: sidecar chain at %d exceeds depth %d", ErrCorrupt, head, t.cfg.SpillDepth)
 		}
-		if t.dropRetired != nil && t.dropRetired.any(sid, t.runUnits) {
+		if t.anyRetired(sid, t.runUnits) {
 			return nil, fmt.Errorf("%w: inherited sidecar %d already retired", ErrCorrupt, sid)
 		}
 		var sb []byte
@@ -889,7 +906,7 @@ func (t *Tree) retireChainEpoch(owner, head node.UnitID, parentEpoch uint8) erro
 	for _, p := range pages {
 		t.retireNode(p)
 	}
-	return nil
+	return t.checkTC()
 }
 
 // drain empties the branch's buffer into its children: messages for
@@ -1059,6 +1076,9 @@ func (t *Tree) drainFullest(path []level, id node.UnitID, buf []byte) (deep bool
 // was delivered and every delivered child was a leaf (uniform tree depth
 // implies all children of buf are leaves).
 func (t *Tree) deliver(path []level, id node.UnitID, buf []byte, msgs, keepers []node.Msg) (deep, allLeaves bool, err error) {
+	if len(path) >= maxDepth {
+		return false, false, fmt.Errorf("%w: descent exceeded depth %d", ErrCorrupt, maxDepth)
+	}
 	sawLeaf, sawBranch := false, false
 	for i := 0; i < len(msgs); i++ {
 		snap := t.structGen
@@ -1512,6 +1532,9 @@ func (df *drainFrame) collectAndReset(t *Tree, id node.UnitID, buf []byte, chain
 	for _, pid := range t.judgedIDs {
 		t.retireNode(pid)
 	}
+	if err := t.checkTC(); err != nil {
+		return nil, err
+	}
 	return msgs, nil
 }
 
@@ -1567,14 +1590,11 @@ func (t *Tree) applyMsgAtLeaf(path []level, leafID node.UnitID, leafBuf []byte, 
 		// here means the file or the drain lost a write.
 		return fmt.Errorf("%w: buffered delete of %x found no entry", ErrCorrupt, m.Key)
 	}
-	t.retireFreed(freed)
-	if err := t.checkTC(); err != nil {
-		return err // a retirement parked a verdict
-	}
 	if node.Count(leafBuf) == 0 {
-		return t.removeEmpty(path, leafID)
+		return t.retireFreedAndRemoveEmpty(path, leafID, freed)
 	}
-	return nil
+	t.retireFreed(freed)
+	return t.checkTC()
 }
 
 // applyOversized applies a message too large for an empty buffer:
@@ -1582,8 +1602,8 @@ func (t *Tree) applyMsgAtLeaf(path []level, leafID node.UnitID, leafBuf []byte, 
 // branch it passes — the whole path must be message-free for a direct
 // leaf apply to sit at the correct age position.
 func (t *Tree) applyOversized(path []level, id node.UnitID, buf []byte, m node.Msg) (retry bool, err error) {
-	for depth := 0; ; depth++ {
-		if depth > maxDepth {
+	for {
+		if len(path) >= maxDepth {
 			return false, fmt.Errorf("%w: oversized apply exceeded depth %d", ErrCorrupt, maxDepth)
 		}
 		idx, child, err := t.branch.DescendIdx(&t.cfg, buf, m.Key, t.tcFn)
@@ -1603,6 +1623,9 @@ func (t *Tree) applyOversized(path []level, id node.UnitID, buf []byte, m node.M
 		path = append(path, level{id: id, idx: idx, buf: buf})
 		if cleaf {
 			return false, t.applyMsgAtLeaf(path, cid, cbuf, m)
+		}
+		if len(path) >= maxDepth {
+			return false, fmt.Errorf("%w: oversized apply exceeded depth %d", ErrCorrupt, maxDepth)
 		}
 		has, n, err := t.bufferState(cbuf)
 		if err != nil {

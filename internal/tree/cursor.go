@@ -379,7 +379,7 @@ func emptyKey() []byte {
 // view: inline values reference the page, overflow values the extent
 // run. Valid until the next positioning call.
 func (c *Cursor) Value() ([]byte, error) {
-	if c.valid && c.gen == c.t.gen && !c.ents[c.idx].hasVE {
+	if c.valid && c.gen == c.t.gen && c.t.w == nil && !c.ents[c.idx].hasVE {
 		return c.ents[c.idx].val, nil
 	}
 	return c.valueSlow()
@@ -389,13 +389,50 @@ func (c *Cursor) valueSlow() ([]byte, error) {
 	if !c.Valid() {
 		return nil, c.Err()
 	}
+	if c.t.w != nil {
+		if c.mc != nil {
+			if !c.mc.verifyRetainedEpochs() {
+				c.fail(c.mc.err)
+				return nil, c.err
+			}
+			c.leafEpoch = c.mc.leafEpoch
+		} else if !c.verifyRetainedEpochs() {
+			return nil, c.err
+		}
+	}
 	e := &c.ents[c.idx]
+	if !e.hasVE {
+		return e.val, nil
+	}
 	if c.t.w != nil {
 		c.t.hasReadEpoch, c.t.readMaxEpoch = c.leafEpoch < 2, c.leafEpoch
 	}
 	ext, err := c.t.extent(e.ve.Page, e.ve.Len)
 	c.t.hasReadEpoch = false
 	return ext, err
+}
+
+func (c *Cursor) verifyRetainedEpochs() bool {
+	curEp := c.t.rootMaxEpoch
+	for i := range c.stack {
+		lv := &c.stack[i]
+		ep, err := c.t.stepFrameEpoch(lv.id, min(curEp, lv.epoch))
+		if err != nil {
+			c.fail(err)
+			return false
+		}
+		lv.epoch = ep
+		curEp = ep
+	}
+	if c.leafID != 0 {
+		ep, err := c.t.stepFrameEpoch(c.leafID, min(curEp, c.leafEpoch))
+		if err != nil {
+			c.fail(err)
+			return false
+		}
+		c.leafEpoch = ep
+	}
+	return true
 }
 
 // fail invalidates the cursor with err (sticky).
@@ -717,6 +754,10 @@ func (c *Cursor) reset() {
 // cleanly; any structural, empty-separator, or ancestor-containment fault fails
 // the cursor closed with ErrCorrupt.
 func (c *Cursor) loadCursorFence() {
+	if c.t.w != nil && !c.verifyRetainedEpochs() {
+		c.fenceState = fenceDisarmed
+		return
+	}
 	lo, hi := c.fenceLo[:0], c.fenceHi[:0]
 	hasLo, hasHi := false, false
 	for i := range c.stack {
@@ -921,6 +962,9 @@ func (c *Cursor) SeekGE(probe []byte) bool {
 		c.reset()
 		return false
 	}
+	if c.t.w != nil && !c.verifyRetainedEpochs() {
+		return false
+	}
 	if c.leafPage != nil && c.fenceMiss < 2 {
 		// Tier 1: in-window containment proves probe routes to c.leafPage once
 		// the pinned leaf's root-to-leaf fence is armed and bounds c.ents.
@@ -1048,6 +1092,9 @@ func (c *Cursor) SeekLT(probe []byte) bool {
 		c.reset()
 		return false
 	}
+	if c.t.w != nil && !c.verifyRetainedEpochs() {
+		return false
+	}
 	if c.leafPage != nil && c.fenceMiss < 2 {
 		if c.grp >= 0 && len(c.ents) > 0 &&
 			bytes.Compare(probe, c.key(0)) > 0 && bytes.Compare(probe, c.key(len(c.ents)-1)) <= 0 {
@@ -1166,6 +1213,9 @@ func (c *Cursor) nextSlow() bool {
 	if !c.live() || !c.valid {
 		return false
 	}
+	if c.t.w != nil && !c.verifyRetainedEpochs() {
+		return false
+	}
 	c.fenceMiss = 0
 	return c.settleForward(c.idx + 1)
 }
@@ -1182,6 +1232,9 @@ func (c *Cursor) prevSlow() bool {
 		return c.syncMC(c.mc.Prev())
 	}
 	if !c.live() || !c.valid {
+		return false
+	}
+	if c.t.w != nil && !c.verifyRetainedEpochs() {
 		return false
 	}
 	c.fenceMiss = 0
@@ -1207,7 +1260,11 @@ func (c *Cursor) settleForward(i int) bool {
 	if c.boundsOn {
 		return c.settleForwardBounded(i)
 	}
-	c.idx, c.valid, c.plainWin = i, true, len(c.ents)-1
+	win := len(c.ents) - 1
+	if c.t.w != nil {
+		win = 0
+	}
+	c.idx, c.valid, c.plainWin = i, true, win
 	return true
 }
 
@@ -1231,7 +1288,11 @@ func (c *Cursor) settleBackward(i int) bool {
 	if c.boundsOn {
 		return c.settleBackwardBounded(i)
 	}
-	c.idx, c.valid, c.plainWin = i, true, len(c.ents)-1
+	win := len(c.ents) - 1
+	if c.t.w != nil {
+		win = 0
+	}
+	c.idx, c.valid, c.plainWin = i, true, win
 	return true
 }
 
@@ -1279,6 +1340,9 @@ func (c *Cursor) NextLogical() bool {
 		return c.syncMC(c.mc.NextLogical())
 	}
 	if !c.live() || !c.valid {
+		return false
+	}
+	if c.t.w != nil && !c.verifyRetainedEpochs() {
 		return false
 	}
 	w := c.t.cfg.SuffixWidth

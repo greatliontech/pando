@@ -2,6 +2,7 @@ package tree
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"maps"
@@ -808,4 +809,458 @@ func TestTreeBoundaryAndGateTable(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestPropTreeMultiEpochSavepointCollapseAndFaults exercises two sibling trees
+// sharing a unified memPager (reuseRPL=true) across all 6 (Leaf x Branch)
+// layout pairs, 4 KiB & 8 KiB frames, SuffixWidth 0 & 8, Encrypted, BufferFence,
+// SpillDepth 0..2, inline & overflow keys/extents, correlated Get hints,
+// retained write-tx Cursor/mergeCursor operations across sibling RPL reuse and
+// FreezeRootEpoch savepoints, appendFast splits, unary root collapses,
+// RelocateCircuitSlice, nested savepoint rollbacks, exact post-commit unit
+// conservation, and mp.clone() negative fault-injection forks.
+func TestPropTreeMultiEpochSavepointCollapseAndFaults(t *testing.T) {
+	type treeSnap struct {
+		root  node.UnitID
+		dirty bool
+		epoch uint8
+		ora   map[string][]byte
+	}
+	type pairSave struct {
+		msp   memSavepoint
+		snaps [2]treeSnap
+	}
+
+	rapid.Check(t, func(rt *rapid.T) {
+		layouts := allTreeLayouts()
+		lc0 := layouts[rapid.IntRange(0, len(layouts)-1).Draw(rt, "layout0")]
+		lc1 := layouts[rapid.IntRange(0, len(layouts)-1).Draw(rt, "layout1")]
+		exp := rapid.IntRange(0, 1).Draw(rt, "exp")
+		sfxW := rapid.SampledFrom([]int{0, 8}).Draw(rt, "sfxW")
+		enc := rapid.Bool().Draw(rt, "encrypted")
+		mkCfg := func(lc layoutCase, tag string) node.Config {
+			c := node.Config{
+				PageSize:     node.UnitSize << exp,
+				GroupTarget:  rapid.SampledFrom([]int{2, 8}).Draw(rt, tag+".gt"),
+				SuffixWidth:  sfxW,
+				InlineT:      40,
+				Checksums:    !enc,
+				Encrypted:    enc,
+				BufferFence:  rapid.Bool().Draw(rt, tag+".fence"),
+				SpillDepth:   rapid.IntRange(0, 2).Draw(rt, tag+".spill"),
+				DrainFullest: rapid.Bool().Draw(rt, tag+".drainFullest"),
+			}
+			c.LeafType = lc.leaf.Type()
+			c.BranchType = lc.branch.Type()
+			return c
+		}
+		cfgs := [2]node.Config{mkCfg(lc0, "c0"), mkCfg(lc1, "c1")}
+		lcs := [2]layoutCase{lc0, lc1}
+
+		mp := newMemPager()
+		mp.reuseRPL = true
+
+		var trs [2]*Tree
+		var ora [2]map[string][]byte
+		for i := 0; i < 2; i++ {
+			var bb BufferedBranch
+			if b, ok := lcs[i].branch.(BufferedBranch); ok {
+				bb = b
+			}
+			trs[i] = &Tree{}
+			trs[i].ResetWriterBound(cfgs[i], lcs[i].leaf, lcs[i].branch, bb, 0, mp, nil)
+			ora[i] = map[string][]byte{}
+		}
+
+		verifyOracle := func(idx int, where string) {
+			tr := trs[idx]
+			want := ora[idx]
+			sorted := slices.Sorted(maps.Keys(want))
+			c := tr.Cursor()
+			var gotKeys []string
+			for ok := c.First(); ok; ok = c.Next() {
+				k := string(c.Key())
+				v, verr := c.Value()
+				if verr != nil {
+					rt.Fatalf("%s tree[%d] Cursor.Value(%x): %v", where, idx, k, verr)
+				}
+				if !bytes.Equal(v, want[k]) {
+					rt.Fatalf("%s tree[%d] Cursor.Value(%x) mismatch (got %dB, want %dB)", where, idx, k, len(v), len(want[k]))
+				}
+				gotKeys = append(gotKeys, k)
+			}
+			if cerr := c.Err(); cerr != nil {
+				rt.Fatalf("%s tree[%d] Cursor.Err: %v", where, idx, cerr)
+			}
+			if !slices.Equal(gotKeys, sorted) {
+				rt.Fatalf("%s tree[%d] keys len=%d, want %d", where, idx, len(gotKeys), len(sorted))
+			}
+		}
+
+		verifyCommittedConservation := func(where string) {
+			seen := make([]int, int(mp.next))
+			markSpan := func(tag string, first node.UnitID, units int) {
+				for k := 0; k < units; k++ {
+					u := int(first) + k
+					if u <= 0 || u >= len(seen) {
+						rt.Fatalf("%s: %s out-of-range unit %d (next=%d)", where, tag, u, mp.next)
+					}
+					seen[u]++
+					if seen[u] > 1 {
+						rt.Fatalf("%s: %s duplicate unit %d across live trees / freeQueue", where, tag, u)
+					}
+				}
+			}
+			for i := 0; i < 2; i++ {
+				if trs[i].Root() == 0 {
+					continue
+				}
+				var bb BufferedBranch
+				if b, ok := lcs[i].branch.(BufferedBranch); ok {
+					bb = b
+				}
+				rd := &Tree{}
+				rd.ResetReaderBound(cfgs[i], lcs[i].leaf, lcs[i].branch, bb, trs[i].Root(), mp)
+				rerr := rd.ReachDedupContext(
+					context.Background(),
+					func(head node.UnitID, units int) error {
+						markSpan(fmt.Sprintf("t%d.page", i), head, units)
+						return nil
+					},
+					func(head node.UnitID, units int) error {
+						markSpan(fmt.Sprintf("t%d.ext", i), head, units)
+						return nil
+					},
+					nil,
+					nil,
+					nil,
+				)
+				if rerr != nil {
+					rt.Fatalf("%s: tree[%d] ReachDedupContext: %v", where, i, rerr)
+				}
+			}
+			for _, fu := range mp.freeQueue {
+				markSpan("freeQueue", fu, 1)
+			}
+			for u := 1; u < len(seen); u++ {
+				if seen[u] != 1 {
+					rt.Fatalf("%s: unit %d conservation count = %d, want 1 (next=%d free=%d)",
+						where, u, seen[u], mp.next, len(mp.freeQueue))
+				}
+			}
+		}
+
+		runFaultForks := func(where string) {
+			// Run cloned negative fault-injection forks whenever t0 has a committed branch root!
+			r0 := trs[0].Root()
+			if r0 == 0 {
+				return
+			}
+			rb := mp.slice(r0, cfgs[0].FrameUnits())
+			if len(rb) == 0 || rb[0] == cfgs[0].LeafType {
+				return
+			}
+			nsep := lcs[0].branch.SepCount(&cfgs[0], rb)
+
+			// Fork A: sibling Epoch-2 (or Epoch-1 frozen) collision on t0's Ptr0!
+			{
+				cp := mp.clone()
+				var bb0, bb1 BufferedBranch
+				if b, ok := lcs[0].branch.(BufferedBranch); ok {
+					bb0 = b
+				}
+				if b, ok := lcs[1].branch.(BufferedBranch); ok {
+					bb1 = b
+				}
+				ft1 := &Tree{}
+				ft1.ResetWriterBound(cfgs[1], lcs[1].leaf, lcs[1].branch, bb1, trs[1].Root(), cp, nil)
+				if err := ft1.Put([]byte("fork/live"), bytes.Repeat([]byte{'L'}, 128)); err != nil {
+					rt.Fatalf("%s fork ft1.Put: %v", where, err)
+				}
+				sibID := ft1.Root()
+				freezeSib := rapid.Bool().Draw(rt, where+".freezeSib")
+				if freezeSib {
+					_ = cp.pushSavepoint()
+					ft1.FreezeRootEpoch()
+				}
+				sibUnits := cfgs[1].FrameUnits()
+				sibSnap := bytes.Clone(cp.slice(sibID, sibUnits))
+
+				// Point t0's committed branch root Ptr0 to sibID (which is Epoch 2 or Epoch 1 on cp!).
+				crb := cp.slice(r0, cfgs[0].FrameUnits())
+				lcs[0].branch.SetChild(&cfgs[0], crb, -1, sibID)
+
+				ft0 := &Tree{}
+				ft0.ResetWriterBound(cfgs[0], lcs[0].leaf, lcs[0].branch, bb0, r0, cp, nil)
+				if _, _, gerr := ft0.Get([]byte("\x00")); !errors.Is(gerr, ErrCorrupt) {
+					rt.Fatalf("%s fork Get on Epoch-collided Ptr0 = %v, want ErrCorrupt", where, gerr)
+				}
+				fc := ft0.Cursor()
+				if fc.First() || !errors.Is(fc.Err(), ErrCorrupt) {
+					rt.Fatalf("%s fork Cursor.First on Epoch-collided Ptr0 = %v, want ErrCorrupt", where, fc.Err())
+				}
+				if perr := ft0.Put([]byte("\x00"), []byte("bad")); !errors.Is(perr, ErrCorrupt) {
+					rt.Fatalf("%s fork Put on Epoch-collided Ptr0 = %v, want ErrCorrupt", where, perr)
+				}
+				ft0.SetRoot(r0, false, 0)
+				if _, _, relErr := ft0.RelocateRange(1, cp.next, 16, func(int, int, int) bool { return true }, nil); !errors.Is(relErr, ErrCorrupt) {
+					rt.Fatalf("%s fork RelocateRange on Epoch-collided Ptr0 = %v, want ErrCorrupt", where, relErr)
+				}
+				ft0.SetRoot(r0, false, 0)
+				if derr := ft0.Drop(); !errors.Is(derr, ErrCorrupt) {
+					rt.Fatalf("%s fork Drop on Epoch-collided Ptr0 = %v, want ErrCorrupt", where, derr)
+				}
+				if !bytes.Equal(cp.slice(sibID, sibUnits), sibSnap) {
+					rt.Fatalf("%s fork mutated sibling tree's live frame!", where)
+				}
+			}
+
+			// Fork B: duplicate child pointer (Ptr1 = Ptr0) or self-cycle (Ptr0 = r0 on 0x05) conservation!
+			if nsep >= 1 {
+				cp2 := mp.clone()
+				var bb0 BufferedBranch
+				if b, ok := lcs[0].branch.(BufferedBranch); ok {
+					bb0 = b
+				}
+				crb := cp2.slice(r0, cfgs[0].FrameUnits())
+				ptr0 := lcs[0].branch.Ptr0(&cfgs[0], crb)
+				lcs[0].branch.SetChild(&cfgs[0], crb, 0, ptr0)
+
+				ft0 := &Tree{}
+				ft0.ResetWriterBound(cfgs[0], lcs[0].leaf, lcs[0].branch, bb0, r0, cp2, nil)
+				if _, _, relErr := ft0.RelocateRange(1, cp2.next, 32, func(int, int, int) bool { return true }, nil); !errors.Is(relErr, ErrCorrupt) {
+					rt.Fatalf("%s fork dup-child RelocateRange = %v, want ErrCorrupt", where, relErr)
+				}
+				for u, cnt := range cp2.retired {
+					if cnt > 1 {
+						rt.Fatalf("%s fork RelocateRange double-retired unit %d (%d times)", where, u, cnt)
+					}
+				}
+				clear(cp2.retired)
+				ft0.SetRoot(r0, false, 0)
+				if drErr := ft0.DeleteRange(nil, nil); !errors.Is(drErr, ErrCorrupt) {
+					rt.Fatalf("%s fork dup-child DeleteRange = %v, want ErrCorrupt", where, drErr)
+				}
+				for u, cnt := range cp2.retired {
+					if cnt > 1 {
+						rt.Fatalf("%s fork DeleteRange double-retired unit %d (%d times)", where, u, cnt)
+					}
+				}
+			}
+		}
+
+		var saves []pairSave
+		nSteps := rapid.IntRange(18, 36).Draw(rt, "steps")
+		if testing.Short() && nSteps > 22 {
+			nSteps = 22
+		}
+		forked := false
+
+		for step := 0; step < nSteps; step++ {
+			ti := rapid.IntRange(0, 1).Draw(rt, fmt.Sprintf("ti%d", step))
+			tr := trs[ti]
+			cfg := &cfgs[ti]
+			op := rapid.IntRange(0, 9).Draw(rt, fmt.Sprintf("op%d", step))
+
+			switch op {
+			case 0, 1: // Single Put (inline or overflow key & value)
+				k := genTreeKey(rt, cfg.InlineThreshold(), sfxW, fmt.Sprintf("pk%d", step))
+				vLen := rapid.SampledFrom([]int{0, 16, cfg.InlineThreshold() + 12, 4300}).Draw(rt, fmt.Sprintf("vl%d", step))
+				if testing.Short() && vLen > 600 {
+					vLen = cfg.InlineThreshold() + 12
+				}
+				v := bytes.Repeat([]byte{byte(step + 1)}, vLen)
+				if err := tr.Put(k, v); err != nil {
+					rt.Fatalf("step %d tree[%d] Put: %v", step, ti, err)
+				}
+				ora[ti][string(k)] = v
+
+			case 2: // Ascending rightmost burst to exercise appendFast leaf/branch splits!
+				burst := rapid.IntRange(8, 22).Draw(rt, fmt.Sprintf("burst%d", step))
+				for b := 0; b < burst; b++ {
+					k := fmt.Appendf(nil, "zz/%02d/%03d", step, b)
+					if sfxW > 0 {
+						sfx := make([]byte, sfxW)
+						sfx[len(sfx)-1] = byte(b)
+						k = append(k, sfx...)
+					}
+					v := bytes.Repeat([]byte{byte('a' + (step+b)%26)}, 140)
+					if err := tr.Put(k, v); err != nil {
+						rt.Fatalf("step %d tree[%d] append burst Put: %v", step, ti, err)
+					}
+					ora[ti][string(k)] = v
+				}
+
+			case 3: // Correlated Get burst (arming & probing hintBounds) + live write-tx Cursor across sibling RPL reuse!
+				sorted := slices.Sorted(maps.Keys(ora[ti]))
+				if len(sorted) > 0 {
+					idx := rapid.IntRange(0, len(sorted)-1).Draw(rt, fmt.Sprintf("gidx%d", step))
+					for off := 0; off < 3 && idx+off < len(sorted); off++ {
+						k := []byte(sorted[idx+off])
+						got, ok, err := tr.Get(k)
+						if err != nil || !ok || !bytes.Equal(got, ora[ti][string(k)]) {
+							rt.Fatalf("step %d tree[%d] correlated Get(%x) = (ok=%v, err=%v)", step, ti, k, ok, err)
+						}
+					}
+					// Also probe a non-existent neighbor key to exercise authoritative hintBounds absence!
+					missKey := append(bytes.Clone([]byte(sorted[idx])), 0x00)
+					gotM, okM, errM := tr.Get(missKey)
+					if errM != nil {
+						rt.Fatalf("step %d tree[%d] miss Get: %v", step, ti, errM)
+					}
+					wantM, wantOKM := ora[ti][string(missKey)]
+					if okM != wantOKM || (wantOKM && !bytes.Equal(gotM, wantM)) {
+						rt.Fatalf("step %d tree[%d] miss Get mismatch", step, ti)
+					}
+				}
+				// Open a retained write-tx cursor on tr, mutate sibling tree (consuming freeQueue!),
+				// and verify the retained cursor continues stepping & reading Value() cleanly!
+				c := tr.Cursor()
+				hasFirst := c.First()
+				if hasFirst != (len(sorted) > 0) {
+					rt.Fatalf("step %d tree[%d] Cursor.First=%v, want %v (err=%v)", step, ti, hasFirst, len(sorted) > 0, c.Err())
+				}
+				other := 1 - ti
+				sibKey := fmt.Appendf(nil, "sib/%02d", step)
+				if sfxW > 0 {
+					sibKey = append(sibKey, make([]byte, sfxW)...)
+				}
+				sibVal := bytes.Repeat([]byte{'S'}, 180)
+				if err := trs[other].Put(sibKey, sibVal); err != nil {
+					rt.Fatalf("step %d sibling Put: %v", step, err)
+				}
+				ora[other][string(sibKey)] = sibVal
+				if hasFirst {
+					v0, verr := c.Value()
+					if verr != nil || !bytes.Equal(v0, ora[ti][sorted[0]]) {
+						rt.Fatalf("step %d retained Cursor.Value after sibling write: err=%v", step, verr)
+					}
+					if len(sorted) > 1 {
+						if !c.Next() {
+							rt.Fatalf("step %d retained Cursor.Next failed: %v", step, c.Err())
+						}
+						v1, verr1 := c.Value()
+						if verr1 != nil || !bytes.Equal(v1, ora[ti][sorted[1]]) {
+							rt.Fatalf("step %d retained Cursor.Next Value mismatch: err=%v", step, verr1)
+						}
+					}
+				}
+
+			case 4: // Delete or unary-collapsing DeleteRange / per-key drain!
+				sorted := slices.Sorted(maps.Keys(ora[ti]))
+				if len(sorted) == 0 {
+					continue
+				}
+				if len(sorted) > 2 && rapid.Bool().Draw(rt, fmt.Sprintf("collapse%d", step)) {
+					if rapid.Bool().Draw(rt, fmt.Sprintf("collapseByDel%d", step)) {
+						// Delete all keys except sorted[0] one-by-one to exercise Delete / buffered drain collapseUnaryRoot!
+						for _, k := range sorted[1:] {
+							ok, err := tr.Delete([]byte(k))
+							if err != nil || !ok {
+								rt.Fatalf("step %d tree[%d] collapse Delete(%x)=(%v, %v)", step, ti, k, ok, err)
+							}
+							delete(ora[ti], k)
+						}
+					} else {
+						// DeleteRange([sorted[1], nil)) leaving only sorted[0] so root collapses!
+						cut := []byte(sorted[1])
+						if err := tr.DeleteRange(cut, nil); err != nil {
+							rt.Fatalf("step %d tree[%d] collapse DeleteRange: %v", step, ti, err)
+						}
+						for _, k := range sorted[1:] {
+							delete(ora[ti], k)
+						}
+					}
+				} else {
+					pick := sorted[rapid.IntRange(0, len(sorted)-1).Draw(rt, fmt.Sprintf("dpick%d", step))]
+					ok, err := tr.Delete([]byte(pick))
+					if err != nil || !ok {
+						rt.Fatalf("step %d tree[%d] Delete(%x)=(%v, %v)", step, ti, pick, ok, err)
+					}
+					delete(ora[ti], pick)
+				}
+
+			case 5: // RelocateCircuitSlice over a drawn unit window
+				if mp.next > 2 {
+					mid := node.UnitID(rapid.IntRange(1, int(mp.next)-1).Draw(rt, fmt.Sprintf("rmid%d", step)))
+					budget := rapid.SampledFrom([]int{2, 6, 32}).Draw(rt, fmt.Sprintf("rbud%d", step))
+					vbud := rapid.SampledFrom([]int{0, 3, 12}).Draw(rt, fmt.Sprintf("rvbud%d", step))
+					_, _, _, _, rerr := tr.RelocateCircuitSlice(
+						[]node.UnitRange{{Lo: mid, Hi: mp.next}},
+						budget, vbud, nil,
+						func(int, int, int) bool { return true },
+						nil,
+					)
+					if rerr != nil {
+						rt.Fatalf("step %d tree[%d] RelocateCircuitSlice: %v", step, ti, rerr)
+					}
+				}
+
+			case 6: // Push nested savepoint + FreezeRootEpoch on both trees!
+				if len(saves) < 3 {
+					var snaps [2]treeSnap
+					for i := 0; i < 2; i++ {
+						snaps[i] = treeSnap{
+							root:  trs[i].Root(),
+							dirty: trs[i].Dirty(),
+							epoch: trs[i].RootMaxEpoch(),
+							ora:   maps.Clone(ora[i]),
+						}
+					}
+					msp := mp.pushSavepoint()
+					trs[0].FreezeRootEpoch()
+					trs[1].FreezeRootEpoch()
+					saves = append(saves, pairSave{msp: msp, snaps: snaps})
+				}
+
+			case 7: // Rollback savepoint + SetRoot(..., snap.epoch)!
+				if len(saves) > 0 {
+					top := saves[len(saves)-1]
+					saves = saves[:len(saves)-1]
+					mp.rollbackSavepoint(top.msp)
+					for i := 0; i < 2; i++ {
+						trs[i].SetRoot(top.snaps[i].root, top.snaps[i].dirty, top.snaps[i].epoch)
+						ora[i] = top.snaps[i].ora
+					}
+				}
+
+			default: // Commit batch, verify exact unit conservation, and run cloned negative fault forks!
+				mp.commitAll()
+				saves = saves[:0]
+				for i := 0; i < 2; i++ {
+					var bb BufferedBranch
+					if b, ok := lcs[i].branch.(BufferedBranch); ok {
+						bb = b
+					}
+					r := trs[i].Root()
+					trs[i].ResetWriterBound(cfgs[i], lcs[i].leaf, lcs[i].branch, bb, r, mp, nil)
+				}
+				verifyCommittedConservation(fmt.Sprintf("step-%d-commit", step))
+				if !forked {
+					r0 := trs[0].Root()
+					if r0 != 0 && mp.slice(r0, cfgs[0].FrameUnits())[0] != cfgs[0].LeafType {
+						runFaultForks(fmt.Sprintf("step-%d", step))
+						forked = true
+					}
+				}
+			}
+
+			verifyOracle(0, fmt.Sprintf("step-%d", step))
+			verifyOracle(1, fmt.Sprintf("step-%d", step))
+		}
+
+		mp.commitAll()
+		for i := 0; i < 2; i++ {
+			var bb BufferedBranch
+			if b, ok := lcs[i].branch.(BufferedBranch); ok {
+				bb = b
+			}
+			r := trs[i].Root()
+			trs[i].ResetWriterBound(cfgs[i], lcs[i].leaf, lcs[i].branch, bb, r, mp, nil)
+		}
+		verifyCommittedConservation("final-commit")
+		if !forked {
+			runFaultForks("final")
+		}
+	})
 }

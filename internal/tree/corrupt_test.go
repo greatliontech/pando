@@ -273,7 +273,7 @@ func TestPoisonedAbortOnly(t *testing.T) {
 		t.Fatalf("Delete after poison: %v, want ErrPoisoned", err)
 	}
 	// Rollback rewinds and clears.
-	tr.SetRoot(root, false)
+	tr.SetRoot(root, false, 0)
 	if tr.Poisoned() != nil {
 		t.Fatal("rollback did not clear the poison")
 	}

@@ -2766,9 +2766,15 @@ func TestPropPagerSavepointEpochAndWindowRollback(t *testing.T) {
 
 	rapid.Check(t, func(rt *rapid.T) {
 		v := newMemVFSSized(8 << 20)
+		encrypted := rapid.Bool().Draw(rt, "encrypted")
+		var encKey []byte
+		if encrypted {
+			encKey = bytes.Repeat([]byte{0x4B}, 32)
+		}
 		p, err := Create("", Options{
 			MaxSize:        8 << 20,
-			Checksums:      true,
+			Checksums:      !encrypted,
+			EncryptionKey:  encKey,
 			Windows:        WindowsOn,
 			poisonRecycled: true,
 			VFS:            v,
@@ -2857,12 +2863,56 @@ func TestPropPagerSavepointEpochAndWindowRollback(t *testing.T) {
 				if wantMax == 0 && p.Writable(mf.first, mf.units) != nil {
 					rt.Fatalf("%s: committed %d+%d unexpectedly Writable", step, mf.first, mf.units)
 				}
+				if wantMax == 0 {
+					fr, ferr := p.Frame(mf.first, mf.units)
+					if ferr != nil || fr[16] != mf.tag {
+						rt.Fatalf("%s: clean committed %d+%d Frame err=%v tag=%#x want=%#x", step, mf.first, mf.units, ferr, fr[16], mf.tag)
+					}
+				}
+			}
+			// Verify FirstAllocEpochAbove batch probe equivalence against MaxAllocEpoch across unit sizes and thresholds
+			// on both Pager and a read-only NewShard probe!
+			probeShard := p.NewShard()
+			for _, u := range []int{1, 2, 4} {
+				var probeIDs []node.UnitID
+				for _, cid := range committedOrder {
+					if committed[cid].units == u {
+						probeIDs = append(probeIDs, cid)
+					}
+				}
+				for _, mf := range batch {
+					if mf.units == u {
+						probeIDs = append(probeIDs, mf.first)
+					}
+				}
+				for _, maxEp := range []uint8{0, 1, 2} {
+					var wantID, wantShardID node.UnitID
+					var wantOK, wantShardOK bool
+					for _, pid := range probeIDs {
+						if !wantOK && p.MaxAllocEpoch(pid, u) > maxEp {
+							wantID, wantOK = pid, true
+						}
+						if !wantShardOK && probeShard.MaxAllocEpoch(pid, u) > maxEp {
+							wantShardID, wantShardOK = pid, true
+						}
+					}
+					gotID, gotOK := p.FirstAllocEpochAbove(probeIDs, u, maxEp)
+					if gotOK != wantOK || gotID != wantID {
+						rt.Fatalf("%s: FirstAllocEpochAbove(u=%d, maxEp=%d) = (%d, %v), want (%d, %v)",
+							step, u, maxEp, gotID, gotOK, wantID, wantOK)
+					}
+					sID, sOK := probeShard.FirstAllocEpochAbove(probeIDs, u, maxEp)
+					if sOK != wantShardOK || sID != wantShardID {
+						rt.Fatalf("%s: Shard.FirstAllocEpochAbove(u=%d, maxEp=%d) = (%d, %v), want (%d, %v)",
+							step, u, maxEp, sID, sOK, wantShardID, wantShardOK)
+					}
+				}
 			}
 		}
 
 		steps := rapid.IntRange(18, 45).Draw(rt, "steps")
 		for stepIdx := 0; stepIdx < steps; stepIdx++ {
-			op := rapid.IntRange(0, 7).Draw(rt, "op")
+			op := rapid.IntRange(0, 8).Draw(rt, "op")
 			switch op {
 			case 0, 1: // AllocFrames or AllocWindowFrames on Pager
 				units := 1 << rapid.IntRange(0, 2).Draw(rt, "exp")
@@ -3017,6 +3067,63 @@ func TestPropPagerSavepointEpochAndWindowRollback(t *testing.T) {
 					rt.Fatalf("step %d: unit conservation violated after Commit: live(%d)+rplChain(%d)+listed(%d)=%d, want HighWater-2=%d",
 						stepIdx, liveUnits, len(p.rpl), p.ListedUnits(), got, want)
 				}
+			case 8: // ArmRelease + prepareCommit under active savepoint, then RollbackTo(preSP) or Abort!
+				if len(batch) == 0 && len(batchRetired) == 0 {
+					continue
+				}
+				for p.pullOne() == pulled {
+				}
+				p.ArmRelease()
+				p.prepareCommit()
+				cHW := p.committedReadableHW()
+				metaHW := node.UnitID(p.Meta().HighWater)
+				roShard := p.NewShard()
+				if cHW < metaHW {
+					for u := cHW; u < metaHW; u++ {
+						if got := p.MaxAllocEpoch(u, 1); got != 2 {
+							rt.Fatalf("step %d: released tail unit %d MaxAllocEpoch=%d, want 2", stepIdx, u, got)
+						}
+						if bad, ok := p.FirstAllocEpochAbove([]node.UnitID{u}, 1, 1); !ok || bad != u {
+							rt.Fatalf("step %d: FirstAllocEpochAbove(released=%d) = (%d, %v), want (%d, true)", stepIdx, u, bad, ok, u)
+						}
+						if got := roShard.MaxAllocEpoch(u, 1); got != 2 {
+							rt.Fatalf("step %d: Shard.MaxAllocEpoch(released=%d)=%d, want 2", stepIdx, u, got)
+						}
+						if bad, ok := roShard.FirstAllocEpochAbove([]node.UnitID{u}, 1, 1); !ok || bad != u {
+							rt.Fatalf("step %d: Shard.FirstAllocEpochAbove(released=%d)=(%d, %v), want (%d, true)", stepIdx, u, bad, ok, u)
+						}
+						if _, isDirty := p.dirty[u]; !isDirty {
+							if p.Readable(u, 1) || p.Run(u, 1) != nil || roShard.Readable(u, 1) {
+								rt.Fatalf("step %d: released tail unit %d remained readable", stepIdx, u)
+							}
+							if _, ferr := p.Frame(u, 1); !errors.Is(ferr, node.ErrCorrupt) {
+								rt.Fatalf("step %d: Frame(released=%d) = %v, want node.ErrCorrupt", stepIdx, u, ferr)
+							}
+						}
+					}
+				}
+				if p.hasPendingRPL && p.pendingRPL.tail != 0 {
+					tailU := node.UnitID(p.pendingRPL.tail)
+					if _, isDirty := p.dirty[tailU]; isDirty {
+						if got := p.MaxAllocEpoch(tailU, 1); got != 2 {
+							rt.Fatalf("step %d: prepared RPL tail %d MaxAllocEpoch=%d, want 2", stepIdx, tailU, got)
+						}
+					}
+				}
+				if len(saves) > 0 && rapid.Bool().Draw(rt, "unwindPrepareToSP") {
+					top := saves[len(saves)-1]
+					saves = saves[:len(saves)-1]
+					p.RollbackTo(top.sp)
+					batch = batch[:top.allocLen]
+					savedIdx = top.prevSave
+					batchRetired = batchRetired[:top.retLen]
+				} else {
+					p.Abort()
+					batch = batch[:0]
+					batchRetired = batchRetired[:0]
+					saves = saves[:0]
+					savedIdx = 0
+				}
 			}
 			verifyBatchInvariants(fmt.Sprintf("step-%d-op-%d", stepIdx, op))
 		}
@@ -3038,7 +3145,7 @@ func TestPropPagerSavepointEpochAndWindowRollback(t *testing.T) {
 			rt.Fatal("final wroteAfterClose tripped")
 		}
 		if rootID != 0 {
-			rp, err := Open("", Options{MaxSize: 8 << 20, Checksums: true, VFS: v.reboot()})
+			rp, err := Open("", Options{MaxSize: 8 << 20, Checksums: !encrypted, EncryptionKey: encKey, VFS: v.reboot()})
 			if err != nil {
 				rt.Fatalf("reboot Open: %v", err)
 			}

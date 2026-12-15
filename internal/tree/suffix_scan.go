@@ -163,6 +163,7 @@ func (c *Cursor) SetSuffixBounds(min, max []byte) {
 		c.mc.truncate(0)
 		c.mc.ents = c.mc.ents[:0]
 		c.mc.leafID, c.mc.leafPage, c.mc.leafEpoch = 0, nil, 0
+		c.mc.prunedID, c.mc.prunedEpoch = 0, 0
 	}
 	if min == nil && max == nil {
 		c.sfxOn, c.sfxEmpty = false, false
@@ -293,6 +294,8 @@ func (c *Cursor) checkEmptySuffixRoot(rootB []byte, rootIsLeaf bool) bool {
 // ID, popping exhausted branch levels. False at the tree's right edge
 // or on error.
 func (c *Cursor) stepNextSibling() (node.UnitID, bool) {
+	c.leafID, c.leafPage, c.leafEpoch = 0, nil, 0
+	c.fenceState, c.winFenceChecked = fenceUnknown, false
 	for len(c.stack) > 0 {
 		lv := &c.stack[len(c.stack)-1]
 		if !c.ensureKids(lv) {
@@ -336,6 +339,8 @@ func (c *Cursor) stepNextSibling() (node.UnitID, bool) {
 // popping exhausted branch levels. False at the tree's left edge or on
 // error.
 func (c *Cursor) stepPrevSibling() (node.UnitID, bool) {
+	c.leafID, c.leafPage, c.leafEpoch = 0, nil, 0
+	c.fenceState, c.winFenceChecked = fenceUnknown, false
 	for len(c.stack) > 0 {
 		lv := &c.stack[len(c.stack)-1]
 		if !c.ensureKids(lv) {
@@ -547,6 +552,7 @@ func (m *mergeCursor) sfxEmpty() bool {
 func (m *mergeCursor) checkEmptySuffixRoot() bool {
 	m.truncate(0)
 	m.leafID, m.leafEpoch = 0, 0
+	m.prunedID, m.prunedEpoch = 0, 0
 	if m.t.root == 0 {
 		return false
 	}

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -1236,6 +1237,1228 @@ func TestDropLenientEpochRejectionDedupAndCommittedUnitCount(t *testing.T) {
 		// [rootID, rootID+2) = {rootID (in seen, retired on root leave!), padAfterRoot (unretired)} -> 1 SkippedUnit!
 		if gotSkips[unret] != 1 || gotSkips[rootID] != 1 {
 			t.Fatalf("plain retireExtent skips = %v, want {%d:1, %d:1}", gotSkips, unret, rootID)
+		}
+	})
+}
+
+func TestUnaryCollapseAndSetRootPreserveRootMaxEpoch(t *testing.T) {
+	// 1. Plain & BranchBuffered unary collapse (Delete & DeleteRange) on unified memPager.
+	for _, buffered := range []bool{false, true} {
+		for _, op := range []string{"delete", "delete-range"} {
+			mode := "plain"
+			var bl Branch = node.BranchPlain{}
+			var bb BufferedBranch
+			if buffered {
+				mode = "buffered"
+				bl = node.BranchBuffered{}
+				bb = node.BranchBuffered{}
+			}
+			t.Run(mode+"/"+op, func(t *testing.T) {
+				cfg := node.Config{
+					PageSize:    4096,
+					GroupTarget: 8,
+					LeafType:    node.PageLeafInterleaved,
+					BranchType:  bl.Type(),
+					Checksums:   true,
+					SpillDepth:  1,
+				}
+				sepKey := []byte("z")
+				if buffered && op == "delete" {
+					// Windowless 0x05 root branch with SpillDepth=0 forces Delete("z/0")
+					// through applyOversized -> applyMsgAtLeaf -> removeEmpty -> collapseUnaryRoot.
+					cfg.SpillDepth = 0
+					sepKey = append([]byte("z"), bytes.Repeat([]byte{0}, 4047)...)
+				}
+				cfg.InlineT = node.DeriveInlineT(&cfg)
+				ll := node.LeafInterleaved{}
+				mp := newMemPager()
+
+				l0, l0Buf := mp.AllocFrames(1, 1)
+				clear(l0Buf)
+				ll.Build(&cfg, l0Buf, []node.Entry{{Key: []byte("a/0"), Val: []byte("va0")}})
+
+				l1, l1Buf := mp.AllocFrames(1, 1)
+				clear(l1Buf)
+				ll.Build(&cfg, l1Buf, []node.Entry{{Key: []byte("z/0"), Val: []byte("vz0")}})
+
+				rootID, rootBuf := mp.AllocFrames(1, 1)
+				clear(rootBuf)
+				if got := bl.Build(&cfg, rootBuf, []node.Sep{{Key: sepKey, Ptr: l1}}, l0); got != 1 {
+					t.Fatalf("Build root separators = %d, want 1", got)
+				}
+				mp.commitAll()
+
+				victim := &Tree{}
+				victim.ResetWriterBound(cfg, ll, bl, bb, rootID, mp, nil)
+				if op == "delete" {
+					if ok, err := victim.Delete([]byte("z/0")); err != nil || !ok {
+						t.Fatalf("Delete(z/0) = (%v, %v), want (true, nil)", ok, err)
+					}
+				} else {
+					if err := victim.DeleteRange([]byte("z"), nil); err != nil {
+						t.Fatalf("DeleteRange([z, nil)) = %v", err)
+					}
+				}
+				if victim.Root() != l0 || !victim.Dirty() {
+					t.Fatalf("after unary collapse: root=%d dirty=%v, want root=%d dirty=true", victim.Root(), victim.Dirty(), l0)
+				}
+				if victim.RootMaxEpoch() != 0 {
+					t.Fatalf("unary collapse inflated RootMaxEpoch to %d, want 0", victim.RootMaxEpoch())
+				}
+
+				if v, ok, err := victim.Get([]byte("a/0")); err != nil || !ok || string(v) != "va0" {
+					t.Fatalf("pre-reuse Get(a/0) = (%q, %v, %v)", v, ok, err)
+				}
+
+				// Simulate sibling tree in the same closure reusing l0 at Epoch 2 and overwriting l0Buf.
+				mp.setUnitEpoch(l0, 2)
+				ll.Build(&cfg, l0Buf, []node.Entry{{Key: []byte("secret"), Val: []byte("other-live")}})
+				otherSnap := bytes.Clone(l0Buf)
+
+				checkVerb := func(name string, fn func(*Tree) error) {
+					t.Helper()
+					victim.SetRoot(l0, true, 0)
+					if victim.RootMaxEpoch() != 0 {
+						t.Fatalf("%s: SetRoot(0) yielded RootMaxEpoch=%d", name, victim.RootMaxEpoch())
+					}
+					err := fn(victim)
+					if !errors.Is(err, errCommittedRefsWritable) {
+						t.Fatalf("%s err = %v, want errCommittedRefsWritable", name, err)
+					}
+					if !bytes.Equal(l0Buf, otherSnap) {
+						t.Fatalf("%s mutated sibling tree's live writable root in place!", name)
+					}
+				}
+				checkVerb("Get", func(tr *Tree) error {
+					_, _, err := tr.Get([]byte("secret"))
+					return err
+				})
+				checkVerb("Cursor.First", func(tr *Tree) error {
+					c := tr.Cursor()
+					_ = c.First()
+					return c.Err()
+				})
+				checkVerb("Put", func(tr *Tree) error {
+					return tr.Put([]byte("clobber"), []byte("x"))
+				})
+				checkVerb("Delete", func(tr *Tree) error {
+					_, err := tr.Delete([]byte("secret"))
+					return err
+				})
+				checkVerb("DeleteRange", func(tr *Tree) error {
+					return tr.DeleteRange([]byte("a"), []byte("z"))
+				})
+				checkVerb("Drop", func(tr *Tree) error {
+					return tr.Drop()
+				})
+			})
+		}
+	}
+
+	// 2. SetRoot clamping & first-savepoint unfreeze back to Epoch 2.
+	t.Run("SetRoot-clamping-and-first-savepoint-unfreeze", func(t *testing.T) {
+		cfg := node.Config{PageSize: 4096, GroupTarget: 8, Checksums: true}
+		mp := newMemPager()
+		tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchPlain{}, 0, mp, nil)
+		if err := tr.Put([]byte("k"), []byte("v")); err != nil {
+			t.Fatal(err)
+		}
+		mp.commitAll()
+		rootID := tr.Root()
+
+		w := &Tree{}
+		w.ResetWriter(cfg, node.LeafInterleaved{}, node.BranchPlain{}, rootID, mp, nil)
+		w.SetRoot(0, false, 0)
+		if w.RootMaxEpoch() != 2 {
+			t.Fatalf("SetRoot(0, false, 0) RootMaxEpoch = %d, want 2", w.RootMaxEpoch())
+		}
+		w.SetRoot(rootID, false, 2)
+		if w.RootMaxEpoch() != 0 {
+			t.Fatalf("SetRoot(committed, false, 2) RootMaxEpoch = %d, want 0", w.RootMaxEpoch())
+		}
+		// Dirty=true on unshadowed committed root (Writable == nil, MaxAllocEpoch == 0) must clamp to 0.
+		w.SetRoot(rootID, true, 2)
+		if w.RootMaxEpoch() != 0 {
+			t.Fatalf("SetRoot(committed, true, 2) RootMaxEpoch = %d, want 0", w.RootMaxEpoch())
+		}
+		// Non-writable Epoch-2 collision (markSiblingUnits: Writable == nil, MaxAllocEpoch == 2) clamps to <= 1, never 2.
+		mp.markSiblingUnits(rootID, 1)
+		w.SetRoot(rootID, true, 2)
+		if w.RootMaxEpoch() != 1 {
+			t.Fatalf("SetRoot(unwritable-ep2, true, 2) RootMaxEpoch = %d, want 1", w.RootMaxEpoch())
+		}
+		w.SetRoot(rootID, true, 0)
+		if w.RootMaxEpoch() != 0 {
+			t.Fatalf("SetRoot(unwritable-ep2, true, 0) RootMaxEpoch = %d, want 0", w.RootMaxEpoch())
+		}
+		delete(mp.unwritableOverride, rootID)
+		mp.clearUnitEpoch(rootID)
+
+		// First-savepoint unfreeze: C1 allocates writable Epoch-2 root r1, snap captures ep=2
+		// BEFORE FreezeRootEpoch clamps it to 1 at C2 entry; rolling back C2 unfreezes r1 back to Epoch 2!
+		w.SetRoot(rootID, false, 0)
+		if err := w.Put([]byte("k2"), []byte("v2")); err != nil {
+			t.Fatal(err)
+		}
+		r1 := w.Root()
+		snapEpoch := w.RootMaxEpoch()
+		if snapEpoch != 2 || mp.Writable(r1, 1) == nil {
+			t.Fatalf("expected C1 root %d writable at Epoch 2, got epoch=%d", r1, snapEpoch)
+		}
+		sp := mp.pushSavepoint()
+		w.FreezeRootEpoch()
+		if w.RootMaxEpoch() != 1 || mp.Writable(r1, 1) != nil {
+			t.Fatalf("after pushSavepoint + FreezeRootEpoch: epoch=%d writable=%v, want (1, false)",
+				w.RootMaxEpoch(), mp.Writable(r1, 1) != nil)
+		}
+		if err := w.Put([]byte("k3-rolled-back"), []byte("v3")); err != nil {
+			t.Fatal(err)
+		}
+		// Roll back C2: mp.rollbackSavepoint(sp) restores r1 as Writable != nil, and SetRoot(..., snapEpoch=2) restores Epoch 2!
+		mp.rollbackSavepoint(sp)
+		w.SetRoot(r1, true, snapEpoch)
+		if w.RootMaxEpoch() != 2 || mp.Writable(r1, 1) == nil {
+			t.Fatalf("after C2 rollback: RootMaxEpoch=%d writable=%v, want (2, true)",
+				w.RootMaxEpoch(), mp.Writable(r1, 1) != nil)
+		}
+		if err := w.Put([]byte("k4"), []byte("v4")); err != nil {
+			t.Fatal(err)
+		}
+		if w.Root() != r1 {
+			t.Fatalf("expected post-unfreeze Put to mutate r1=%d in place, got %d", r1, w.Root())
+		}
+	})
+
+	// 3. 8 KiB tail-unit reuse at Epoch 1 & Epoch 2.
+	t.Run("8KiB-tail-unit-reuse-and-Epoch1-promoted-survivor", func(t *testing.T) {
+		cfg := node.Config{
+			PageSize:    8192,
+			GroupTarget: 8,
+			LeafType:    node.PageLeafInterleaved,
+			BranchType:  node.PageBranchPlain,
+			Checksums:   true,
+		}
+		cfg.InlineT = node.DeriveInlineT(&cfg)
+		ll := node.LeafInterleaved{}
+		bl := node.BranchPlain{}
+		mp := newMemPager()
+
+		l0, l0Buf := mp.AllocFrames(1, 2)
+		clear(l0Buf)
+		ll.Build(&cfg, l0Buf, []node.Entry{{Key: []byte("a/0"), Val: []byte("va0")}})
+
+		l1, l1Buf := mp.AllocFrames(1, 2)
+		clear(l1Buf)
+		ll.Build(&cfg, l1Buf, []node.Entry{{Key: []byte("z/0"), Val: []byte("vz0")}})
+
+		rootID, rootBuf := mp.AllocFrames(1, 2)
+		clear(rootBuf)
+		bl.Build(&cfg, rootBuf, []node.Sep{{Key: []byte("z"), Ptr: l1}}, l0)
+		mp.commitAll()
+
+		mp.setUnitEpoch(l0+1, 1)
+		mp.setUnitEpoch(rootID, 1)
+		w := &Tree{}
+		w.ResetWriterBound(cfg, ll, bl, nil, rootID, mp, nil)
+		w.SetRoot(rootID, true, 1)
+		if w.RootMaxEpoch() != 1 {
+			t.Fatalf("initial Epoch-1 root RootMaxEpoch = %d, want 1", w.RootMaxEpoch())
+		}
+		if ok, err := w.Delete([]byte("z/0")); err != nil || !ok {
+			t.Fatalf("Delete(z/0) on 8KiB Epoch-1 tree = (%v, %v), want (true, nil)", ok, err)
+		}
+		if w.Root() != l0 || w.RootMaxEpoch() != 1 {
+			t.Fatalf("after 8KiB Epoch-1 collapse: root=%d epoch=%d, want root=%d epoch=1", w.Root(), w.RootMaxEpoch(), l0)
+		}
+		if v, ok, err := w.Get([]byte("a/0")); err != nil || !ok || string(v) != "va0" {
+			t.Fatalf("Get(a/0) on Epoch-1 promoted 8KiB root = (%q, %v, %v)", v, ok, err)
+		}
+		w.SetRoot(l0, true, 1)
+		if w.RootMaxEpoch() != 1 {
+			t.Fatalf("SetRoot(l0, true, 1) = %d, want 1", w.RootMaxEpoch())
+		}
+
+		// Reusing ONLY the tail unit l0+1 at Epoch 2 must be caught by both Get and mutating Put/Delete!
+		mp.setUnitEpoch(l0+1, 2)
+		if _, _, err := w.Get([]byte("a/0")); !errors.Is(err, errCommittedRefsWritable) {
+			t.Fatalf("8KiB tail-unit Epoch-2 Get err = %v, want errCommittedRefsWritable", err)
+		}
+		if err := w.Put([]byte("a/1"), []byte("va1")); !errors.Is(err, errCommittedRefsWritable) || w.Poisoned() == nil {
+			t.Fatalf("8KiB tail-unit Epoch-2 Put err = %v (poisoned=%v), want errCommittedRefsWritable", err, w.Poisoned())
+		}
+	})
+
+	// 4. FreezeRootEpoch & hintProbe ancestor (hintStack + hintExtra) + extent epoch checks.
+	t.Run("FreezeRootEpoch-and-hintProbe-enforce-ancestor-and-extent-epochs", func(t *testing.T) {
+		cfg := node.Config{
+			PageSize:    4096,
+			GroupTarget: 8,
+			LeafType:    node.PageLeafInterleaved,
+			BranchType:  node.PageBranchPlain,
+			Checksums:   true,
+		}
+		cfg.InlineT = node.DeriveInlineT(&cfg)
+		ll := node.LeafInterleaved{}
+		bl := node.BranchPlain{}
+		mp := newMemPager()
+
+		seed := NewWriter(cfg, ll, bl, 0, mp, nil)
+		extHead := seed.writeExtent(bytes.Repeat([]byte{'E'}, 5000))
+		extRef := node.ExtentRef{Page: extHead, Len: 5000}
+
+		l0, l0Buf := mp.AllocFrames(1, 1)
+		clear(l0Buf)
+		ll.Build(&cfg, l0Buf, []node.Entry{
+			{Key: []byte("a/0"), ValExt: &extRef},
+			{Key: []byte("a/1"), Val: []byte("inline-v1")},
+		})
+		l1, l1Buf := mp.AllocFrames(1, 1)
+		clear(l1Buf)
+		ll.Build(&cfg, l1Buf, []node.Entry{{Key: []byte("z/0"), Val: []byte("vz0")}})
+
+		// Build a 10-branch deep chain (strictly nested upper bounds "z/01" < ... < "z/10" from leaf-parent up to root)
+		// so hintExtra (depth >= 8) and hintBounds are both armed!
+		cur := l0
+		var deepBranches []node.UnitID
+		for h := 0; h < 10; h++ {
+			bid, bbuf := mp.AllocFrames(1, 1)
+			clear(bbuf)
+			sep := fmt.Appendf(nil, "z/%02d", h+1)
+			bl.Build(&cfg, bbuf, []node.Sep{{Key: sep, Ptr: l1}}, cur)
+			deepBranches = append(deepBranches, bid)
+			cur = bid
+		}
+		rootID := cur
+		mp.commitAll()
+
+		w := &Tree{}
+		w.ResetWriterBound(cfg, ll, bl, nil, rootID, mp, nil)
+		for i := 0; i < 2; i++ {
+			if v, ok, err := w.Get([]byte("a/1")); err != nil || !ok || string(v) != "inline-v1" {
+				t.Fatalf("warmup Get %d = (%q, %v, %v)", i, v, ok, err)
+			}
+		}
+		if !w.hintBounds || len(w.hintExtra) == 0 {
+			t.Fatalf("expected hintBounds and hintExtra armed on 10-level tree (bounds=%v extra=%d)", w.hintBounds, len(w.hintExtra))
+		}
+		// Reuse a deep hintExtra ancestor (deepBranches[0], depth 9) at Epoch 2 while rootID and l0 remain Epoch 0!
+		mp.setUnitEpoch(deepBranches[0], 2)
+		if _, _, err := w.Get([]byte("a/1")); !errors.Is(err, errCommittedRefsWritable) {
+			t.Fatalf("Get after hintExtra ancestor reused at Epoch 2 = %v, want errCommittedRefsWritable", err)
+		}
+		mp.clearUnitEpoch(deepBranches[0])
+
+		// Reuse rootID (hintStack[0]) at Epoch 2 while l0 remains Epoch 0!
+		for i := 0; i < 2; i++ {
+			_, _, _ = w.Get([]byte("a/1"))
+		}
+		mp.setUnitEpoch(rootID, 2)
+		if _, _, err := w.Get([]byte("a/1")); !errors.Is(err, errCommittedRefsWritable) {
+			t.Fatalf("Get after hintStack root reused at Epoch 2 = %v, want errCommittedRefsWritable", err)
+		}
+		mp.clearUnitEpoch(rootID)
+
+		// Multi-closure savepoint FreezeRootEpoch check: arm wcValid and hint in Epoch 2,
+		// pushSavepoint + FreezeRootEpoch, then reuse extHead at Epoch 2.
+		w2 := &Tree{}
+		w2.ResetWriterBound(cfg, ll, bl, nil, rootID, mp, nil)
+		if err := w2.Put([]byte("a/2"), []byte("inline-v2")); err != nil {
+			t.Fatal(err)
+		}
+		for i := 0; i < 20; i++ {
+			if err := w2.Put(fmt.Appendf(nil, "zz/%04d", i), bytes.Repeat([]byte{'r'}, 250)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if !w2.wcValid {
+			t.Fatal("expected wcValid armed after rightmost leaf split")
+		}
+		if v, ok, err := w2.Get([]byte("a/1")); err != nil || !ok || string(v) != "inline-v1" {
+			t.Fatalf("Epoch-2 Get(a/1) = (%q, %v, %v)", v, ok, err)
+		}
+		if w2.hintEpoch != 2 {
+			t.Fatalf("expected hintEpoch == 2 before FreezeRootEpoch, got %d", w2.hintEpoch)
+		}
+		_ = mp.pushSavepoint()
+		w2.FreezeRootEpoch()
+		if w2.RootMaxEpoch() != 1 || w2.wcValid || w2.hintID != 0 {
+			t.Fatalf("after FreezeRootEpoch: rootMaxEpoch=%d wcValid=%v hintID=%d, want (1, false, 0)",
+				w2.RootMaxEpoch(), w2.wcValid, w2.hintID)
+		}
+		mp.setUnitEpoch(extHead, 2)
+		if _, _, err := w2.Get([]byte("a/0")); !errors.Is(err, errCommittedRefsWritable) {
+			t.Fatalf("Get(a/0) on frozen Epoch-1 leaf referencing Epoch-2 extHead = %v, want errCommittedRefsWritable", err)
+		}
+	})
+
+	// 5. Retained write-tx Cursor and mergeCursor (including 0-message sidecar hop & FreezeRootEpoch).
+	t.Run("Retained-write-tx-Cursor-and-mergeCursor-epoch-enforcement", func(t *testing.T) {
+		// 5a. Plain write-tx Cursor (unbounded and SetBounds, SuffixWidth=4 for NextLogical, inline + overflow Value).
+		plainCfg := node.Config{
+			PageSize:    4096,
+			GroupTarget: 4,
+			SuffixWidth: 4,
+			LeafType:    node.PageLeafInterleaved,
+			BranchType:  node.PageBranchPlain,
+			Checksums:   true,
+		}
+		plainCfg.InlineT = node.DeriveInlineT(&plainCfg)
+		ll := node.LeafInterleaved{}
+		bl := node.BranchPlain{}
+		mp := newMemPager()
+
+		seed := NewWriter(plainCfg, ll, bl, 0, mp, nil)
+		extHead := seed.writeExtent(bytes.Repeat([]byte{'V'}, 4500))
+		extRef := node.ExtentRef{Page: extHead, Len: 4500}
+
+		l0, l0Buf := mp.AllocFrames(1, 1)
+		clear(l0Buf)
+		ll.Build(&plainCfg, l0Buf, []node.Entry{
+			{Key: []byte("a/00\x00\x00\x00\x01"), Val: []byte("v-a00-1")},
+			{Key: []byte("a/00\x00\x00\x00\x02"), Val: []byte("v-a00-2")},
+			{Key: []byte("a/01\x00\x00\x00\x01"), ValExt: &extRef},
+			{Key: []byte("a/02\x00\x00\x00\x01"), Val: []byte("v-a02-1")},
+		})
+		l1, l1Buf := mp.AllocFrames(1, 1)
+		clear(l1Buf)
+		ll.Build(&plainCfg, l1Buf, []node.Entry{
+			{Key: []byte("z/00\x00\x00\x00\x01"), Val: []byte("v-z00-1")},
+		})
+		rootID, rootBuf := mp.AllocFrames(1, 1)
+		clear(rootBuf)
+		bl.Build(&plainCfg, rootBuf, []node.Sep{{Key: []byte("z"), Ptr: l1}}, l0)
+		mp.commitAll()
+
+		w := &Tree{}
+		w.ResetWriterBound(plainCfg, ll, bl, nil, rootID, mp, nil)
+		for _, bounded := range []bool{false, true} {
+			for _, verb := range []string{"Value-inline", "Next", "Prev", "SeekGE", "SeekLT", "NextLogical", "Ancestor-Value"} {
+				c := w.Cursor()
+				if bounded {
+					c.SetBounds([]byte("a/"), []byte("zz"))
+				}
+				if !c.First() {
+					t.Fatal("c.First() = false")
+				}
+				if c.plainWin != 0 {
+					t.Fatalf("writable cursor left plainWin=%d, want 0", c.plainWin)
+				}
+				if verb == "Prev" {
+					if !c.Next() {
+						t.Fatal("c.Next() = false")
+					}
+				}
+				target := l0
+				if verb == "Ancestor-Value" {
+					target = rootID
+				}
+				mp.setUnitEpoch(target, 2)
+				switch verb {
+				case "Value-inline", "Ancestor-Value":
+					if val, err := c.Value(); !errors.Is(err, errCommittedRefsWritable) || val != nil {
+						t.Fatalf("bounded=%v %s = (%q, %v), want errCommittedRefsWritable", bounded, verb, val, err)
+					}
+				case "Next":
+					if c.Next() || !errors.Is(c.Err(), errCommittedRefsWritable) {
+						t.Fatalf("bounded=%v Next err = %v, want errCommittedRefsWritable", bounded, c.Err())
+					}
+				case "Prev":
+					if c.Prev() || !errors.Is(c.Err(), errCommittedRefsWritable) {
+						t.Fatalf("bounded=%v Prev err = %v, want errCommittedRefsWritable", bounded, c.Err())
+					}
+				case "SeekGE":
+					if c.SeekGE([]byte("a/01\x00\x00\x00\x01")) || !errors.Is(c.Err(), errCommittedRefsWritable) {
+						t.Fatalf("bounded=%v SeekGE err = %v, want errCommittedRefsWritable", bounded, c.Err())
+					}
+				case "SeekLT":
+					if c.SeekLT([]byte("a/02\x00\x00\x00\x01")) || !errors.Is(c.Err(), errCommittedRefsWritable) {
+						t.Fatalf("bounded=%v SeekLT err = %v, want errCommittedRefsWritable", bounded, c.Err())
+					}
+				case "NextLogical":
+					if c.NextLogical() || !errors.Is(c.Err(), errCommittedRefsWritable) {
+						t.Fatalf("bounded=%v NextLogical err = %v, want errCommittedRefsWritable", bounded, c.Err())
+					}
+				}
+				mp.clearUnitEpoch(target)
+			}
+		}
+
+		// Overflow Value() across pushSavepoint() + FreezeRootEpoch():
+		// Mutate w in Epoch 2 so root & l0 are shadowed into Epoch-2 frames while still referencing Epoch-0 extHead,
+		// position cursor on "a/01\x00\x00\x00\x01" (c.leafEpoch == 2), freeze across savepoint (RootMaxEpoch -> 1),
+		// then reuse extHead at Epoch 2: c.Value() MUST clamp c.leafEpoch to 1 and reject extHead!
+		if err := w.Put([]byte("a/03\x00\x00\x00\x01"), []byte("v-a03")); err != nil {
+			t.Fatal(err)
+		}
+		cExt := w.Cursor()
+		if !cExt.SeekGE([]byte("a/01\x00\x00\x00\x01")) || cExt.leafEpoch != 2 {
+			t.Fatalf("SeekGE(a/01) ok=%v leafEpoch=%d, want (true, 2)", cExt.Valid(), cExt.leafEpoch)
+		}
+		_ = mp.pushSavepoint()
+		w.FreezeRootEpoch()
+		mp.setUnitEpoch(extHead, 2)
+		if val, err := cExt.Value(); !errors.Is(err, errCommittedRefsWritable) || val != nil {
+			t.Fatalf("overflow Value() after FreezeRootEpoch + extHead reuse = (%v, %v), want errCommittedRefsWritable", len(val), err)
+		}
+		mp.clearUnitEpoch(extHead)
+
+		// 5b. BranchBuffered mergeCursor with 0-message tail sidecar hop & promotion disabled.
+		bufCfg := node.Config{
+			PageSize:    4096,
+			GroupTarget: 4,
+			SuffixWidth: 4,
+			LeafType:    node.PageLeafInterleaved,
+			BranchType:  node.PageBranchSegBuffer,
+			Checksums:   true,
+			SpillDepth:  2,
+		}
+		bufCfg.InlineT = node.DeriveInlineT(&bufCfg)
+		bb := node.BranchBuffered{}
+		mpB := newMemPager()
+
+		bl0, bl0Buf := mpB.AllocFrames(1, 1)
+		clear(bl0Buf)
+		ll.Build(&bufCfg, bl0Buf, []node.Entry{
+			{Key: []byte("b/00\x00\x00\x00\x01"), Val: []byte("vb0-1")},
+			{Key: []byte("b/00\x00\x00\x00\x02"), Val: []byte("vb0-2")},
+			{Key: []byte("b/02\x00\x00\x00\x01"), Val: []byte("vb2-1")},
+		})
+		bl1, bl1Buf := mpB.AllocFrames(1, 1)
+		clear(bl1Buf)
+		ll.Build(&bufCfg, bl1Buf, []node.Entry{
+			{Key: []byte("z/00\x00\x00\x00\x01"), Val: []byte("vz0-1")},
+		})
+
+		// Head sidecar and tail sidecar both linked (tail sidecar has 0 messages, head sidecar has 0 or 1 message!).
+		emptyTailID, emptyTailBuf := mpB.AllocFrames(1, 1)
+		clear(emptyTailBuf)
+		node.InitSidecar(&bufCfg, emptyTailBuf)
+
+		headSideID, headSideBuf := mpB.AllocFrames(1, 1)
+		clear(headSideBuf)
+		node.InitSidecar(&bufCfg, headSideBuf)
+
+		bRootID, bRootBuf := mpB.AllocFrames(1, 1)
+		clear(bRootBuf)
+		bb.Build(&bufCfg, bRootBuf, []node.Sep{{Key: []byte("z"), Ptr: bl1}}, bl0)
+		// Fill bRootBuf with 1 message, spill it into headSideBuf via SpillMessage after linking headSideID,
+		// and link headSideBuf -> emptyTailID!
+		if !setSidecar(bb, &bufCfg, bRootBuf, headSideBuf, headSideID) {
+			t.Fatal("setSidecar failed")
+		}
+		var sc node.Scratch
+		if okSpill, serr := bb.SpillMessage(&bufCfg, bRootBuf, headSideBuf, &sc, node.Msg{
+			Op:  opPut,
+			Key: []byte("b/01\x00\x00\x00\x01"),
+			Val: []byte("from-head-sidecar"),
+		}); serr != nil || !okSpill {
+			t.Fatalf("SpillMessage = (%v, %v)", okSpill, serr)
+		}
+		if !node.SetSidecarNext(headSideBuf, emptyTailID) {
+			t.Fatal("SetSidecarNext failed")
+		}
+		if okApp, aerr := bb.AppendMessage(&bufCfg, bRootBuf, node.Msg{
+			Op:  opPut,
+			Key: []byte("a/msg\x00\x00\x00\x01"),
+			Val: []byte("from-branch-inpage"),
+		}); aerr != nil || !okApp {
+			t.Fatalf("AppendMessage = (%v, %v)", okApp, aerr)
+		}
+		node.SetSubtreeBuffered(bRootBuf, true)
+		mpB.commitAll()
+
+		wb := &Tree{}
+		wb.ResetWriterBound(bufCfg, ll, bb, bb, bRootID, mpB, nil)
+
+		// Verify 20 repeated SeekGE calls never promote/collapse m.runs on a writable tree,
+		// and emptyTailID remains tracked in m.runs!
+		cm := wb.Cursor()
+		for i := 0; i < 20; i++ {
+			if !cm.SeekGE([]byte("b/00")) {
+				t.Fatalf("iter %d SeekGE(b/00) failed: %v", i, cm.Err())
+			}
+		}
+		if cm.mc == nil || len(cm.mc.lv) == 0 || cm.mc.lv[0].reseeks != 0 {
+			t.Fatalf("expected mergeCursor with reseeks=0 on writable tree")
+		}
+		hasEmptyTail := false
+		for _, rs := range cm.mc.runs {
+			if rs.run.side && rs.run.id == emptyTailID && rs.run.n == 0 {
+				hasEmptyTail = true
+			}
+		}
+		if !hasEmptyTail {
+			t.Fatalf("mergeCursor failed to retain 0-message tail sidecar %d in m.runs", emptyTailID)
+		}
+
+		for _, verb := range []string{"Value-branch-msg", "Next", "Prev", "SeekGE", "SeekLT", "NextLogical"} {
+			c := wb.Cursor()
+			if !c.First() {
+				t.Fatalf("%s: First() failed: %v", verb, c.Err())
+			}
+			if verb == "Prev" || verb == "NextLogical" {
+				// Advance onto "b/00\x00\x00\x00\x01" so NextLogical skips two versions and Prev steps back.
+				if !c.Next() {
+					t.Fatalf("%s: warmup Next() failed: %v", verb, c.Err())
+				}
+			}
+			// Reuse ONLY the 0-message tail sidecar at Epoch 2!
+			mpB.setUnitEpoch(emptyTailID, 2)
+			switch verb {
+			case "Value-branch-msg":
+				if val, err := c.Value(); !errors.Is(err, errCommittedRefsWritable) || val != nil {
+					t.Fatalf("mergeCursor Value after 0-msg tail sidecar reuse = (%q, %v), want errCommittedRefsWritable", val, err)
+				}
+			case "Next":
+				if c.Next() || !errors.Is(c.Err(), errCommittedRefsWritable) {
+					t.Fatalf("mergeCursor Next err = %v, want errCommittedRefsWritable", c.Err())
+				}
+			case "Prev":
+				if c.Prev() || !errors.Is(c.Err(), errCommittedRefsWritable) {
+					t.Fatalf("mergeCursor Prev err = %v, want errCommittedRefsWritable", c.Err())
+				}
+			case "SeekGE":
+				if c.SeekGE([]byte("b/01")) || !errors.Is(c.Err(), errCommittedRefsWritable) {
+					t.Fatalf("mergeCursor SeekGE err = %v, want errCommittedRefsWritable", c.Err())
+				}
+			case "SeekLT":
+				if c.SeekLT([]byte("z/00")) || !errors.Is(c.Err(), errCommittedRefsWritable) {
+					t.Fatalf("mergeCursor SeekLT err = %v, want errCommittedRefsWritable", c.Err())
+				}
+			case "NextLogical":
+				if c.NextLogical() || !errors.Is(c.Err(), errCommittedRefsWritable) {
+					t.Fatalf("mergeCursor NextLogical err = %v, want errCommittedRefsWritable", c.Err())
+				}
+			}
+			mpB.clearUnitEpoch(emptyTailID)
+		}
+
+		// 5c. BranchBuffered mergeCursor with suffix-pruned child leaf D (SuffixWidth: 8)
+		// under both Epoch-0 committed and Epoch-1 frozen roots.
+		sfxCfg := node.Config{
+			PageSize:    4096,
+			GroupTarget: 4,
+			SuffixWidth: 8,
+			LeafType:    node.PageLeafInterleaved,
+			BranchType:  node.PageBranchSegBuffer,
+			Checksums:   true,
+			SpillDepth:  2,
+		}
+		sfxCfg.InlineT = node.DeriveInlineT(&sfxCfg)
+		mpS := newMemPager()
+
+		sfxDisjoint := []byte{0, 0, 0, 0, 0, 0, 0, 1}
+		sfxMatch := []byte{0, 0, 0, 0, 0, 0, 0, 9}
+		m1Key := append([]byte("m/01"), sfxMatch...)
+		m2Key := append([]byte("m/02"), sfxMatch...)
+		rKey := append([]byte("z/00"), sfxMatch...)
+
+		disjointLeafID, disjointLeafBuf := mpS.AllocFrames(1, 1)
+		clear(disjointLeafBuf)
+		ll.Build(&sfxCfg, disjointLeafBuf, []node.Entry{
+			{Key: append([]byte("m/leaf"), sfxDisjoint...), Val: []byte("v-disjoint")},
+		})
+		rightLeafID, rightLeafBuf := mpS.AllocFrames(1, 1)
+		clear(rightLeafBuf)
+		ll.Build(&sfxCfg, rightLeafBuf, []node.Entry{
+			{Key: rKey, Val: []byte("v-right")},
+		})
+
+		sRootID, sRootBuf := mpS.AllocFrames(1, 1)
+		clear(sRootBuf)
+		bb.Build(&sfxCfg, sRootBuf, []node.Sep{{Key: []byte("z"), Ptr: rightLeafID}}, disjointLeafID)
+		for _, msg := range []node.Msg{
+			{Op: opPut, Key: m1Key, Val: []byte("v-m1")},
+			{Op: opPut, Key: m2Key, Val: []byte("v-m2")},
+		} {
+			if okApp, aerr := bb.AppendMessage(&sfxCfg, sRootBuf, msg); aerr != nil || !okApp {
+				t.Fatalf("AppendMessage(%q) = (%v, %v)", msg.Key, okApp, aerr)
+			}
+		}
+		node.SetSubtreeBuffered(sRootBuf, true)
+		mpS.commitAll()
+
+		for _, rootEpoch := range []uint8{0, 1} {
+			ws := &Tree{}
+			ws.ResetWriterBound(sfxCfg, ll, bb, bb, sRootID, mpS, nil)
+			if rootEpoch == 1 {
+				mpS.setUnitEpoch(sRootID, 1)
+				mpS.setUnitEpoch(disjointLeafID, 1)
+				mpS.setUnitEpoch(rightLeafID, 1)
+				ws.SetRoot(sRootID, true, 1)
+			}
+			if ws.RootMaxEpoch() != rootEpoch {
+				t.Fatalf("rootEpoch=%d setup RootMaxEpoch() = %d", rootEpoch, ws.RootMaxEpoch())
+			}
+
+			for _, verb := range []string{"Value", "Next", "Prev-from-M1", "Prev-from-M2", "NextLogical", "SeekGE", "SeekLT"} {
+				c := ws.Cursor()
+				c.SetSuffixBounds(sfxMatch, sfxMatch)
+				if !c.First() {
+					t.Fatalf("rootEpoch=%d %s: First() failed: %v", rootEpoch, verb, c.Err())
+				}
+				if !bytes.Equal(c.Key(), m1Key) {
+					t.Fatalf("rootEpoch=%d %s: First() key = %q, want %q", rootEpoch, verb, c.Key(), m1Key)
+				}
+				if c.mc == nil || c.mc.leafID != 0 || c.mc.prunedID != disjointLeafID {
+					t.Fatalf("rootEpoch=%d %s: expected D=%d suffix-pruned (leafID=%d prunedID=%d)",
+						rootEpoch, verb, disjointLeafID, c.mc.leafID, c.mc.prunedID)
+				}
+				if verb == "Prev-from-M2" {
+					if !c.Next() || !bytes.Equal(c.Key(), m2Key) {
+						t.Fatalf("rootEpoch=%d %s: Next() to M2 failed: key=%q err=%v", rootEpoch, verb, c.Key(), c.Err())
+					}
+				}
+				mpS.setUnitEpoch(disjointLeafID, 2)
+				switch verb {
+				case "Value":
+					if val, err := c.Value(); !errors.Is(err, errCommittedRefsWritable) || val != nil {
+						t.Fatalf("rootEpoch=%d pruned Value() = (%q, %v), want errCommittedRefsWritable", rootEpoch, val, err)
+					}
+				case "Next":
+					if c.Next() || !errors.Is(c.Err(), errCommittedRefsWritable) {
+						t.Fatalf("rootEpoch=%d pruned Next() err = %v, want errCommittedRefsWritable", rootEpoch, c.Err())
+					}
+				case "Prev-from-M1", "Prev-from-M2":
+					if c.Prev() || !errors.Is(c.Err(), errCommittedRefsWritable) {
+						t.Fatalf("rootEpoch=%d pruned %s err = %v, want errCommittedRefsWritable", rootEpoch, verb, c.Err())
+					}
+				case "NextLogical":
+					if c.NextLogical() || !errors.Is(c.Err(), errCommittedRefsWritable) {
+						t.Fatalf("rootEpoch=%d pruned NextLogical() err = %v, want errCommittedRefsWritable", rootEpoch, c.Err())
+					}
+				case "SeekGE":
+					if c.SeekGE(m2Key) || !errors.Is(c.Err(), errCommittedRefsWritable) {
+						t.Fatalf("rootEpoch=%d pruned SeekGE() err = %v, want errCommittedRefsWritable", rootEpoch, c.Err())
+					}
+				case "SeekLT":
+					if c.SeekLT([]byte("y")) || !errors.Is(c.Err(), errCommittedRefsWritable) {
+						t.Fatalf("rootEpoch=%d pruned SeekLT() err = %v, want errCommittedRefsWritable", rootEpoch, c.Err())
+					}
+				}
+				if rootEpoch == 1 {
+					mpS.setUnitEpoch(disjointLeafID, 1)
+				} else {
+					mpS.clearUnitEpoch(disjointLeafID)
+				}
+			}
+
+			// Positive control: once the cursor crosses the frontier from D into rightLeafID,
+			// prunedID clears to 0 so D is no longer retained by the cursor.
+			cPos := ws.Cursor()
+			cPos.SetSuffixBounds(sfxMatch, sfxMatch)
+			if !cPos.First() || !cPos.Next() || !cPos.Next() || !bytes.Equal(cPos.Key(), rKey) {
+				t.Fatalf("rootEpoch=%d positive control step to right leaf failed: key=%q err=%v", rootEpoch, cPos.Key(), cPos.Err())
+			}
+			if cPos.mc.prunedID != 0 || cPos.mc.leafID != rightLeafID {
+				t.Fatalf("rootEpoch=%d after landing on rightLeafID=%d: prunedID=%d leafID=%d",
+					rootEpoch, rightLeafID, cPos.mc.prunedID, cPos.mc.leafID)
+			}
+			mpS.setUnitEpoch(disjointLeafID, 2)
+			if val, err := cPos.Value(); err != nil || string(val) != "v-right" {
+				t.Fatalf("rootEpoch=%d Value() on rightLeafID after D left interval = (%q, %v)", rootEpoch, val, err)
+			}
+			mpS.clearUnitEpoch(sRootID)
+			mpS.clearUnitEpoch(disjointLeafID)
+			mpS.clearUnitEpoch(rightLeafID)
+		}
+
+		// 5d. Height-3 writable BranchBuffered mergeCursor stepping/seeking from an
+		// Epoch-2 (and savepoint-frozen Epoch-1) leaf subtree into an unshadowed
+		// Epoch-0 sibling intermediate branch holding buffered messages (covering
+		// crossFrontier forward, crossFrontier reverse, First->Last, and First->SeekGE).
+		h3Cfg := node.Config{
+			PageSize:    4096,
+			GroupTarget: 4,
+			LeafType:    node.PageLeafInterleaved,
+			BranchType:  node.PageBranchSegBuffer,
+			Checksums:   true,
+			SpillDepth:  1,
+		}
+		h3Cfg.InlineT = node.DeriveInlineT(&h3Cfg)
+		for _, rightWritable := range []bool{false, true} {
+			mpH3 := newMemPager()
+			l0, l0Buf := mpH3.AllocFrames(1, 1)
+			clear(l0Buf)
+			ll.Build(&h3Cfg, l0Buf, []node.Entry{{Key: []byte("a/0"), Val: []byte("va0")}})
+			b0, b0Buf := mpH3.AllocFrames(1, 1)
+			clear(b0Buf)
+			bb.Build(&h3Cfg, b0Buf, nil, l0)
+			if okApp, aerr := bb.AppendMessage(&h3Cfg, b0Buf, node.Msg{Op: opPut, Key: []byte("a/buf"), Val: []byte("vabuf")}); aerr != nil || !okApp {
+				t.Fatalf("b0 AppendMessage = (%v, %v)", okApp, aerr)
+			}
+			node.SetSubtreeBuffered(b0Buf, true)
+
+			l1, l1Buf := mpH3.AllocFrames(1, 1)
+			clear(l1Buf)
+			ll.Build(&h3Cfg, l1Buf, []node.Entry{{Key: []byte("m/0"), Val: []byte("vm0")}})
+			b1, b1Buf := mpH3.AllocFrames(1, 1)
+			clear(b1Buf)
+			bb.Build(&h3Cfg, b1Buf, nil, l1)
+			if okApp, aerr := bb.AppendMessage(&h3Cfg, b1Buf, node.Msg{Op: opPut, Key: []byte("m/buf"), Val: []byte("vmbuf")}); aerr != nil || !okApp {
+				t.Fatalf("b1 AppendMessage = (%v, %v)", okApp, aerr)
+			}
+			node.SetSubtreeBuffered(b1Buf, true)
+			mpH3.commitAll()
+
+			// Shadow one side into Epoch 2 while leaving the opposite intermediate branch at Epoch 0.
+			var rootH3 node.UnitID
+			if !rightWritable {
+				l0W, l0WBuf := mpH3.AllocFrames(1, 1)
+				copy(l0WBuf, l0Buf)
+				b0W, b0WBuf := mpH3.AllocFrames(1, 1)
+				clear(b0WBuf)
+				bb.Build(&h3Cfg, b0WBuf, nil, l0W)
+				if okApp, aerr := bb.AppendMessage(&h3Cfg, b0WBuf, node.Msg{Op: opPut, Key: []byte("a/buf"), Val: []byte("vabuf")}); aerr != nil || !okApp {
+					t.Fatalf("b0W AppendMessage = (%v, %v)", okApp, aerr)
+				}
+				node.SetSubtreeBuffered(b0WBuf, true)
+				var rBuf []byte
+				rootH3, rBuf = mpH3.AllocFrames(1, 1)
+				clear(rBuf)
+				bb.Build(&h3Cfg, rBuf, []node.Sep{{Key: []byte("m"), Ptr: b1}}, b0W)
+				node.SetSubtreeBuffered(rBuf, true)
+			} else {
+				l1W, l1WBuf := mpH3.AllocFrames(1, 1)
+				copy(l1WBuf, l1Buf)
+				b1W, b1WBuf := mpH3.AllocFrames(1, 1)
+				clear(b1WBuf)
+				bb.Build(&h3Cfg, b1WBuf, nil, l1W)
+				if okApp, aerr := bb.AppendMessage(&h3Cfg, b1WBuf, node.Msg{Op: opPut, Key: []byte("m/buf"), Val: []byte("vmbuf")}); aerr != nil || !okApp {
+					t.Fatalf("b1W AppendMessage = (%v, %v)", okApp, aerr)
+				}
+				node.SetSubtreeBuffered(b1WBuf, true)
+				var rBuf []byte
+				rootH3, rBuf = mpH3.AllocFrames(1, 1)
+				clear(rBuf)
+				bb.Build(&h3Cfg, rBuf, []node.Sep{{Key: []byte("m"), Ptr: b1W}}, b0)
+				node.SetSubtreeBuffered(rBuf, true)
+			}
+
+			wH3 := &Tree{}
+			wH3.ResetWriterBound(h3Cfg, ll, bb, bb, rootH3, mpH3, nil)
+			wH3.SetRoot(rootH3, true, 2)
+			for _, frozen := range []bool{false, true} {
+				if frozen {
+					mpH3.pushSavepoint()
+					wH3.FreezeRootEpoch()
+				}
+				// Forward scan First() + Next() across crossFrontier(false).
+				cFwd := wH3.Cursor()
+				var gotFwd []string
+				for ok := cFwd.First(); ok; ok = cFwd.Next() {
+					gotFwd = append(gotFwd, string(cFwd.Key()))
+				}
+				if cFwd.Err() != nil || !slices.Equal(gotFwd, []string{"a/0", "a/buf", "m/0", "m/buf"}) {
+					t.Fatalf("rightWritable=%v frozen=%v forward = (%v, %v)", rightWritable, frozen, gotFwd, cFwd.Err())
+				}
+				// Reverse scan Last() + Prev() across crossFrontier(true).
+				cRev := wH3.Cursor()
+				var gotRev []string
+				for ok := cRev.Last(); ok; ok = cRev.Prev() {
+					gotRev = append(gotRev, string(cRev.Key()))
+				}
+				if cRev.Err() != nil || !slices.Equal(gotRev, []string{"m/buf", "m/0", "a/buf", "a/0"}) {
+					t.Fatalf("rightWritable=%v frozen=%v reverse = (%v, %v)", rightWritable, frozen, gotRev, cRev.Err())
+				}
+				// First() -> Last() and Last() -> SeekGE("a/0") / First() -> SeekGE("m/0").
+				cJump := wH3.Cursor()
+				if !cJump.First() || !cJump.Last() || string(cJump.Key()) != "m/buf" || cJump.Err() != nil {
+					t.Fatalf("rightWritable=%v frozen=%v First->Last = (%q, %v)", rightWritable, frozen, cJump.Key(), cJump.Err())
+				}
+				if !cJump.SeekGE([]byte("a/0")) || string(cJump.Key()) != "a/0" || cJump.Err() != nil {
+					t.Fatalf("rightWritable=%v frozen=%v Last->SeekGE(a/0) = (%q, %v)", rightWritable, frozen, cJump.Key(), cJump.Err())
+				}
+				if !cJump.SeekGE([]byte("m/0")) || string(cJump.Key()) != "m/0" || cJump.Err() != nil {
+					t.Fatalf("rightWritable=%v frozen=%v SeekGE(a/0)->SeekGE(m/0) = (%q, %v)", rightWritable, frozen, cJump.Key(), cJump.Err())
+				}
+			}
+		}
+	})
+
+	// 6. Duplicate-retirement & pairwise-disjointness conservation across Put, Delete, drain, and RelocateCircuitSlice.
+	t.Run("Duplicate-retirement-and-relocation-conservation", func(t *testing.T) {
+		ll := node.LeafInterleaved{}
+		bl := node.BranchPlain{}
+		cfg := node.Config{
+			PageSize:    4096,
+			GroupTarget: 8,
+			LeafType:    node.PageLeafInterleaved,
+			BranchType:  node.PageBranchPlain,
+			Checksums:   true,
+		}
+		cfg.InlineT = node.DeriveInlineT(&cfg)
+
+		// 6a. Non-emptying Put overwrite and Delete (committed AND Epoch-2 writable fast-path)
+		// on a corrupt entry whose KeyExt and ValExt reference the same overflow extent unit!
+		for _, op := range []string{"put-overwrite", "delete-committed", "delete-writable-fastpath"} {
+			mp := newMemPager()
+			seed := NewWriter(cfg, ll, bl, 0, mp, nil)
+			ovfLen := uint64(5000)
+			sharedExt := seed.writeExtent(bytes.Repeat([]byte{'S'}, int(ovfLen)))
+			keyRes := bytes.Repeat([]byte{'m'}, cfg.InlineT)
+			fullKey := append(bytes.Clone(keyRes), bytes.Repeat([]byte{'S'}, int(ovfLen))...)
+
+			leafID, leafBuf := mp.AllocFrames(1, 1)
+			clear(leafBuf)
+			ll.Build(&cfg, leafBuf, []node.Entry{
+				{Key: []byte("a/keep"), Val: []byte("stay")},
+				{
+					Key:    fullKey,
+					KeyExt: &node.KeyExtentRef{Page: sharedExt, Len: uint32(len(fullKey))},
+					ValExt: &node.ExtentRef{Page: sharedExt, Len: ovfLen},
+				},
+			})
+			if op != "delete-writable-fastpath" {
+				mp.commitAll()
+			}
+			tr := &Tree{}
+			tr.ResetWriterBound(cfg, ll, bl, nil, leafID, mp, nil)
+			if op == "delete-writable-fastpath" {
+				tr.SetRoot(leafID, true, 2)
+			}
+			var err error
+			if op == "put-overwrite" {
+				err = tr.Put(fullKey, []byte("replacement"))
+			} else {
+				_, err = tr.Delete(fullKey)
+			}
+			if !errors.Is(err, ErrCorrupt) || !strings.Contains(err.Error(), "already retired") || tr.Poisoned() == nil {
+				t.Fatalf("%s err = %v (poisoned=%v), want ErrCorrupt(already retired)", op, err, tr.Poisoned())
+			}
+			if mp.retired[sharedExt] > 1 {
+				t.Fatalf("%s double-retired sharedExt=%d %d times!", op, sharedExt, mp.retired[sharedExt])
+			}
+		}
+
+		// 6b. Promoted root sharing extent with emptied sibling (plain & buffered).
+		for _, buffered := range []bool{false, true} {
+			var bLayout Branch = node.BranchPlain{}
+			var bBuf BufferedBranch
+			if buffered {
+				bLayout = node.BranchBuffered{}
+				bBuf = node.BranchBuffered{}
+			}
+			bcfg := cfg
+			bcfg.BranchType = bLayout.Type()
+			bcfg.InlineT = node.DeriveInlineT(&bcfg)
+			mp := newMemPager()
+			seed := NewWriter(bcfg, ll, bLayout, 0, mp, nil)
+			extHead := seed.writeExtent(bytes.Repeat([]byte{'X'}, 5000))
+			sharedExt := node.ExtentRef{Page: extHead, Len: 5000}
+
+			l0, l0Buf := mp.AllocFrames(1, 1)
+			clear(l0Buf)
+			ll.Build(&bcfg, l0Buf, []node.Entry{{Key: []byte("a/0"), ValExt: &sharedExt}})
+			l1, l1Buf := mp.AllocFrames(1, 1)
+			clear(l1Buf)
+			ll.Build(&bcfg, l1Buf, []node.Entry{{Key: []byte("z/0"), ValExt: &sharedExt}})
+
+			sepKey := []byte("z")
+			if buffered {
+				sepKey = append([]byte("z"), bytes.Repeat([]byte{0}, 4047)...)
+			}
+			rootID, rootBuf := mp.AllocFrames(1, 1)
+			clear(rootBuf)
+			bLayout.Build(&bcfg, rootBuf, []node.Sep{{Key: sepKey, Ptr: l1}}, l0)
+			mp.commitAll()
+
+			tr := &Tree{}
+			tr.ResetWriterBound(bcfg, ll, bLayout, bBuf, rootID, mp, nil)
+			_, err := tr.Delete([]byte("z/0"))
+			if !errors.Is(err, ErrCorrupt) || !strings.Contains(err.Error(), "already retired") || tr.Poisoned() == nil {
+				t.Fatalf("buffered=%v promoted-root shared extent err = %v (poisoned=%v)", buffered, err, tr.Poisoned())
+			}
+		}
+
+		// 6c. Pre-collapse shadow retirement (dup-leaf and self-ptr0 across plain, oversized-del, drain-put).
+		for _, mode := range []string{"plain", "buffered-oversized-del", "buffered-drain-put"} {
+			for _, aliasRoot := range []bool{false, true} {
+				buffered := mode != "plain"
+				var bLayout Branch = node.BranchPlain{}
+				var bBuf BufferedBranch
+				if buffered {
+					bLayout = node.BranchBuffered{}
+					bBuf = node.BranchBuffered{}
+				}
+				bcfg := cfg
+				bcfg.BranchType = bLayout.Type()
+				bcfg.InlineT = node.DeriveInlineT(&bcfg)
+				mp := newMemPager()
+
+				l1, l1Buf := mp.AllocFrames(1, 1)
+				clear(l1Buf)
+				ll.Build(&bcfg, l1Buf, []node.Entry{{Key: []byte("z/0"), Val: []byte("vz0")}})
+
+				rootID, rootBuf := mp.AllocFrames(1, 1)
+				clear(rootBuf)
+				ptr0 := l1
+				if aliasRoot {
+					ptr0 = rootID
+				}
+				sepKey := []byte("z")
+				if mode == "buffered-oversized-del" {
+					sepKey = append([]byte("z"), bytes.Repeat([]byte{0}, 4047)...)
+				}
+				bLayout.Build(&bcfg, rootBuf, []node.Sep{{Key: sepKey, Ptr: l1}}, ptr0)
+				if mode == "buffered-drain-put" {
+					clear(rootBuf)
+					tightSep := append([]byte("z"), bytes.Repeat([]byte{0}, 4033)...)
+					bLayout.Build(&bcfg, rootBuf, []node.Sep{{Key: tightSep, Ptr: l1}}, ptr0)
+					ok, err := bBuf.AppendMessage(&bcfg, rootBuf, node.Msg{Op: opDel, Key: []byte("z/0")})
+					if err != nil || !ok {
+						t.Fatalf("AppendMessage = (%v, %v)", ok, err)
+					}
+					node.SetSubtreeBuffered(rootBuf, true)
+				}
+				mp.commitAll()
+
+				tr := &Tree{}
+				tr.ResetWriterBound(bcfg, ll, bLayout, bBuf, rootID, mp, nil)
+				var err error
+				if mode == "buffered-drain-put" {
+					err = tr.Put([]byte("a/trigger"), []byte("v"))
+				} else {
+					_, err = tr.Delete([]byte("z/0"))
+				}
+				if !errors.Is(err, ErrCorrupt) || !strings.Contains(err.Error(), "already retired") || tr.Poisoned() == nil {
+					t.Fatalf("%s/alias=%v err = %v (poisoned=%v), want ErrCorrupt(already retired)", mode, aliasRoot, err, tr.Poisoned())
+				}
+			}
+		}
+
+		// 6d. RelocateCircuitSlice: same-node shared extent, outside-window-first straddling extent,
+		// duplicate leaf under visitBudget, shared sidecar, and huge 1<<40 ValExt.Len O(1) Readable guard!
+		{
+			mp := newMemPager()
+			seed := NewWriter(cfg, ll, bl, 0, mp, nil)
+			// Allocate a 4-unit extent [extA, extA+4) (12288B -> 1 head + 3 followers = 4 units).
+			extA := seed.writeExtent(bytes.Repeat([]byte{'A'}, 12000))
+			// Also allocate 2 more units right after extA so [extA+2, extA+6) is readable on mp!
+			_, _ = mp.AllocRun(4)
+			// Forge an overflow head at extA+2 so a straddling 4-unit ValExt{Page: extA+2, Len: 12000} is Readable!
+			straddleHead := extA + 2
+			delete(mp.exempt, straddleHead)
+			mp.setFrameLen(straddleHead, 1)
+			mp.allocEnd[straddleHead] = straddleHead + 4
+			for k := 1; k < 4; k++ {
+				mp.exempt[straddleHead+node.UnitID(k)] = struct{}{}
+			}
+			shb := mp.slice(straddleHead, 1)
+			clear(shb)
+			shb[0] = node.PageOverflowHead
+			le.PutUint64(shb[node.ExtentLenOff:], 12000)
+
+			// Leaf 0 (outside window!) references extA; Leaf 1 (inside window!) references straddleHead (overlapping [extA+2, extA+4))!
+			l0, l0Buf := mp.AllocFrames(1, 1)
+			clear(l0Buf)
+			ll.Build(&cfg, l0Buf, []node.Entry{{Key: []byte("a/0"), ValExt: &node.ExtentRef{Page: extA, Len: 12000}}})
+
+			l1, l1Buf := mp.AllocFrames(1, 1)
+			clear(l1Buf)
+			ll.Build(&cfg, l1Buf, []node.Entry{{Key: []byte("z/0"), ValExt: &node.ExtentRef{Page: straddleHead, Len: 12000}}})
+
+			rootID, rootBuf := mp.AllocFrames(1, 1)
+			clear(rootBuf)
+			bl.Build(&cfg, rootBuf, []node.Sep{{Key: []byte("z"), Ptr: l1}}, l0)
+			mp.commitAll()
+
+			// Window covers ONLY [l1, mp.next) so l0 and extA are OUTSIDE rw.wins and visited FIRST!
+			tr := &Tree{}
+			tr.ResetWriterBound(cfg, ll, bl, nil, rootID, mp, nil)
+			_, _, _, _, rerr := tr.RelocateCircuitSlice(
+				[]node.UnitRange{{Lo: l1, Hi: mp.next}},
+				16, 0, nil,
+				func(int, int, int) bool { return true },
+				nil,
+			)
+			if !errors.Is(rerr, ErrCorrupt) || !strings.Contains(rerr.Error(), "overlaps already visited") || tr.Poisoned() == nil {
+				t.Fatalf("outside-window-first straddling extent RelocateCircuitSlice err = %v, want ErrCorrupt(overlaps already visited)", rerr)
+			}
+		}
+
+		{
+			// Duplicate leaf [l0, l0] under visitBudget=2 (root=visit 1, first l0=visit 2, second l0 checked BEFORE visitBudget pause!).
+			mp := newMemPager()
+			l0, l0Buf := mp.AllocFrames(1, 1)
+			clear(l0Buf)
+			ll.Build(&cfg, l0Buf, []node.Entry{{Key: []byte("a/0"), Val: []byte("v")}})
+			rootID, rootBuf := mp.AllocFrames(1, 1)
+			clear(rootBuf)
+			bl.Build(&cfg, rootBuf, []node.Sep{{Key: []byte("z"), Ptr: l0}}, l0)
+			mp.commitAll()
+
+			tr := &Tree{}
+			tr.ResetWriterBound(cfg, ll, bl, nil, rootID, mp, nil)
+			_, _, _, _, rerr := tr.RelocateCircuitSlice(
+				[]node.UnitRange{{Lo: mp.next + 10, Hi: mp.next + 20}},
+				0, 2, nil,
+				func(int, int, int) bool { return true },
+				nil,
+			)
+			if !errors.Is(rerr, ErrCorrupt) || !strings.Contains(rerr.Error(), "duplicate or overlapping node") {
+				t.Fatalf("duplicate leaf under visitBudget=2 err = %v, want ErrCorrupt(duplicate or overlapping node)", rerr)
+			}
+		}
+
+		{
+			// Untrusted 64-bit ValExt.Len = 1 << 40 on an unvisited extent head (both on a committed
+			// outside-window leaf and on an Epoch-2 writable leaf) must fail closed in O(1) via Readable
+			// before touching unitSet (and never silently succeed when the corrupt extent sits outside wins)!
+			for _, dirtyLeaf := range []bool{false, true} {
+				mp := newMemPager()
+				_, _ = mp.AllocFrames(1, 1) // unit 1 (window target below l0)
+				l0, l0Buf := mp.AllocFrames(1, 1)
+				extHead, _ := mp.AllocRun(1)
+				clear(l0Buf)
+				ll.Build(&cfg, l0Buf, []node.Entry{{
+					Key:    []byte("huge"),
+					ValExt: &node.ExtentRef{Page: extHead, Len: 1 << 40},
+				}})
+				if !dirtyLeaf {
+					mp.commitAll()
+				}
+
+				tr := &Tree{}
+				tr.ResetWriterBound(cfg, ll, bl, nil, l0, mp, nil)
+				if dirtyLeaf {
+					tr.SetRoot(l0, true, 2)
+				}
+				_, _, _, _, rerr := tr.RelocateCircuitSlice(
+					[]node.UnitRange{{Lo: 1, Hi: l0}},
+					8, 0, nil,
+					func(int, int, int) bool { return true },
+					nil,
+				)
+				if !errors.Is(rerr, ErrCorrupt) || !strings.Contains(rerr.Error(), "not readable") {
+					t.Fatalf("dirtyLeaf=%v 1<<40 ValExt.Len RelocateCircuitSlice err = %v, want ErrCorrupt(not readable)", dirtyLeaf, rerr)
+				}
+				if len(tr.relo.seen.free) > 2 {
+					t.Fatalf("dirtyLeaf=%v 1<<40 ValExt.Len allocated %d unitBlocks, want <= 2 (O(1) Readable guard!)", dirtyLeaf, len(tr.relo.seen.free))
+				}
+			}
+		}
+	})
+
+	// 7. Bounded 0x05 BranchBuffered descent depth: exact maxDepth positive control + maxDepth+1 and cycle rejection.
+	t.Run("Buffered-cycle-and-exact-maxDepth", func(t *testing.T) {
+		ll := node.LeafInterleaved{}
+		bb := node.BranchBuffered{}
+		cfg := node.Config{
+			PageSize:    4096,
+			GroupTarget: 8,
+			LeafType:    node.PageLeafInterleaved,
+			BranchType:  node.PageBranchSegBuffer,
+			Checksums:   true,
+			SpillDepth:  0,
+		}
+		cfg.InlineT = node.DeriveInlineT(&cfg)
+
+		for _, oversized := range []bool{false, true} {
+			for _, height := range []int{maxDepth, maxDepth + 1} {
+				mp := newMemPager()
+				leafID, leafBuf := mp.AllocFrames(1, 1)
+				clear(leafBuf)
+				ll.Build(&cfg, leafBuf, []node.Entry{{Key: []byte("k/0"), Val: []byte("v0")}})
+				cur := leafID
+				var sepKey []byte
+				if oversized {
+					sepKey = append([]byte("z"), bytes.Repeat([]byte{0}, 4047)...)
+				}
+				for h := 1; h <= height; h++ {
+					id, b := mp.AllocFrames(1, 1)
+					clear(b)
+					if oversized {
+						rID, rBuf := mp.AllocFrames(1, 1)
+						clear(rBuf)
+						ll.Build(&cfg, rBuf, []node.Entry{{Key: []byte("z/9"), Val: []byte("vz")}})
+						bb.Build(&cfg, b, []node.Sep{{Key: sepKey, Ptr: rID}}, cur)
+					} else {
+						bb.Build(&cfg, b, nil, cur)
+						if !(height == maxDepth+1 && h == 1) {
+							for i := 0; ; i++ {
+								ok, err := bb.AppendMessage(&cfg, b, node.Msg{
+									Op:  opPut,
+									Key: fmt.Appendf(nil, "fill/%02d/%04d", h, i),
+									Val: bytes.Repeat([]byte{'f'}, 256),
+								})
+								if err != nil {
+									t.Fatal(err)
+								}
+								if !ok {
+									break
+								}
+							}
+							node.SetSubtreeBuffered(b, true)
+						}
+					}
+					cur = id
+				}
+				mp.commitAll()
+
+				tr := &Tree{}
+				tr.ResetWriterBound(cfg, ll, bb, bb, cur, mp, nil)
+				val := []byte("v-new")
+				if !oversized {
+					val = bytes.Repeat([]byte{'n'}, 256)
+				}
+				err := tr.Put([]byte("a/new"), val)
+				if height == maxDepth {
+					if err != nil {
+						t.Fatalf("oversized=%v height=%d (== maxDepth) err = %v, want nil", oversized, height, err)
+					}
+				} else if !errors.Is(err, ErrCorrupt) || !strings.Contains(err.Error(), "exceeded depth") {
+					t.Fatalf("oversized=%v height=%d (> maxDepth) err = %v, want ErrCorrupt(exceeded depth)", oversized, height, err)
+				}
+			}
+		}
+
+		// Test self-cyclic 0x05 root on BOTH committed (caught on hop 1 by duplicate-retirement!)
+		// and batch-writable in-place frames (caught at maxDepth by len(path) >= maxDepth!).
+		for _, committedCycle := range []bool{true, false} {
+			for _, oversized := range []bool{false, true} {
+				mp := newMemPager()
+				rootID, rootBuf := mp.AllocFrames(1, 1)
+				clear(rootBuf)
+				if oversized {
+					sepKey := append([]byte("z"), bytes.Repeat([]byte{0}, 4047)...)
+					bb.Build(&cfg, rootBuf, []node.Sep{{Key: sepKey, Ptr: rootID}}, rootID)
+				} else {
+					bb.Build(&cfg, rootBuf, nil, rootID)
+					for i := 0; ; i++ {
+						ok, err := bb.AppendMessage(&cfg, rootBuf, node.Msg{
+							Op:  opPut,
+							Key: fmt.Appendf(nil, "cycle/%04d", i),
+							Val: bytes.Repeat([]byte{'c'}, 256),
+						})
+						if err != nil {
+							t.Fatal(err)
+						}
+						if !ok {
+							break
+						}
+					}
+					node.SetSubtreeBuffered(rootBuf, true)
+				}
+				if committedCycle {
+					mp.commitAll()
+				}
+
+				tr := &Tree{}
+				tr.ResetWriterBound(cfg, ll, bb, bb, rootID, mp, nil)
+				if !committedCycle {
+					tr.SetRoot(rootID, true, 2)
+				}
+				err := tr.Put([]byte("a/trigger"), bytes.Repeat([]byte{'t'}, 256))
+				wantSub := "exceeded depth"
+				if committedCycle {
+					wantSub = "already retired"
+				}
+				if !errors.Is(err, ErrCorrupt) || !strings.Contains(err.Error(), wantSub) || tr.Poisoned() == nil {
+					t.Fatalf("cyclic 0x05 committed=%v oversized=%v err = %v (poisoned=%v), want ErrCorrupt(%s)",
+						committedCycle, oversized, err, tr.Poisoned(), wantSub)
+				}
+			}
 		}
 	})
 }

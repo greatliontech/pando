@@ -313,7 +313,7 @@ func TestInheritedChain(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				tr.SetRoot(nid, true)
+				tr.SetRoot(nid, true, 2)
 			}
 			switch fault {
 			case "depth":

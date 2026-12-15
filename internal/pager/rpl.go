@@ -701,6 +701,9 @@ func (p *Pager) maintPageReclaimable(tip node.UnitID, getFloor func() uint64) bo
 // as the commit's re-retired remainder (the FIFO cycling the release
 // design leans on).
 func (p *Pager) MaintDrainLog() {
+	if p.hasPendingRPL {
+		panic("pager: mutation or savepoint after prepareCommit")
+	}
 	for p.pullOne() == pulled {
 	}
 }
@@ -1389,10 +1392,11 @@ func (p *Pager) composeRPL(seq uint64) rplUpdate {
 		if used < len(peeled) {
 			id = peeled[used]
 			used++
-			// Commit-time segment storage: not a batch reuse for
-			// Writable's purposes, and no reuse verdict is minted —
-			// ReusedUnits reports the batch's own allocations.
-			buf = p.register(id, 1, 1, false, nil)
+			// Commit-time segment storage: register as reused so p.sinceReused
+			// records the peeled unit at Epoch 2 when savepoints are active,
+			// while ReusedUnits (counted only in allocUnits/AllocWindowFrames)
+			// still reports the batch's own allocations.
+			buf = p.register(id, 1, 1, true, nil)
 		} else {
 			id, buf = p.allocFresh(1)
 		}
@@ -1734,7 +1738,12 @@ func (p *Pager) ReleaseOwedAtomic() bool {
 // ArmRelease asks the next slot-writing moment (this commit in
 // every-commit sync; the next checkpoint in anchored sync) to lower
 // the frontier over the pool-held tail and shrink the file.
-func (p *Pager) ArmRelease() { p.releaseArmed = true }
+func (p *Pager) ArmRelease() {
+	if p.hasPendingRPL {
+		panic("pager: mutation or savepoint after prepareCommit")
+	}
+	p.releaseArmed = true
+}
 
 // ReleasedUnits reports units released by frontier lowering this open.
 func (p *Pager) ReleasedUnits() uint64 { return p.releasedUnits.Load() }
@@ -1841,11 +1850,19 @@ const (
 // MarkLeak makes the next commit set the meta's leak-pending flag; a
 // settle requested earlier in the batch is overridden — the new leak
 // stands.
-func (p *Pager) MarkLeak() { p.leakMark = leakMarkSet }
+func (p *Pager) MarkLeak() {
+	if p.hasPendingRPL {
+		panic("pager: mutation or savepoint after prepareCommit")
+	}
+	p.leakMark = leakMarkSet
+}
 
 // SettleLeak makes the next commit clear the meta's leak-pending flag
 // unless a leak is marked in the same batch.
 func (p *Pager) SettleLeak() {
+	if p.hasPendingRPL {
+		panic("pager: mutation or savepoint after prepareCommit")
+	}
 	if p.leakMark != leakMarkSet {
 		p.leakMark = leakMarkSettle
 	}

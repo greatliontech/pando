@@ -40,6 +40,7 @@ type Shard struct {
 	allocAt      map[node.UnitID]int // page id -> index into allocs (lazily populated on first non-empty SaveInto)
 	allocAtReady bool
 	saved        int // allocs length at the last savepoint (0 = none)
+	commReader   ShardCommittedReader
 }
 
 // allocMu guards the pager state shards share: the high-water mark,
@@ -60,28 +61,34 @@ func (p *Pager) NewShard() *Shard {
 		p.shardPool[n-1] = nil
 		p.shardPool = p.shardPool[:n-1]
 		s.p = p
-		s.committedHW = node.UnitID(p.meta.HighWater)
+		s.committedHW = p.committedReadableHW()
 		s.fsize = p.fileSize
 		s.dirtyBloom = dirtyBloom{}
 		s.dirtyMin, s.dirtyMax = 0, 0
 		s.allocAtReady = false
 		s.saved = 0
+		s.commReader.s = s
 		return s
 	}
-	return &Shard{
+	s := &Shard{
 		p:           p,
-		committedHW: node.UnitID(p.meta.HighWater),
+		committedHW: p.committedReadableHW(),
 		fsize:       p.fileSize,
 		dirty:       map[node.UnitID][]byte{},
 		exempt:      map[node.UnitID]struct{}{},
 		allocAt:     map[node.UnitID]int{},
 	}
+	s.commReader.s = s
+	return s
 }
 
 // allocSpanBuf reserves n consecutive page ids and pops a pooled slab
 // buffer when available under the allocation lock; fresh buffer
 // allocation and poisonRecycled fills run outside the lock.
 func (p *Pager) allocSpanBuf(n int) (node.UnitID, []byte) {
+	if p.hasPendingRPL {
+		panic("pager: mutation or savepoint after prepareCommit")
+	}
 	p.allocMu.Lock()
 	id, _ := p.allocUnits(n)
 	raw := p.takeSlabLocked(n)
@@ -170,6 +177,94 @@ func (s *Shard) RunVerified(head node.UnitID) bool {
 // verifications under the parent pager's writeback seqlock fence.
 func (s *Shard) MarkRunVerified(head node.UnitID) {}
 
+// CommittedReader returns a zero-allocation read view over committed units in
+// [metaUnits, s.committedHW) that do not overlap s.dirty.
+func (s *Shard) CommittedReader() *ShardCommittedReader { return &s.commReader }
+
+// ShardCommittedReader is an embedded committed-only read view over a Shard:
+// it serves committed units in [metaUnits, s.committedHW) that do not overlap
+// s.dirty (rejecting both active post-savepoint and savepoint-frozen shard
+// allocations).
+type ShardCommittedReader struct {
+	s *Shard
+}
+
+func (r *ShardCommittedReader) raw(first node.UnitID, n int) []byte {
+	return r.s.p.rawRunFor(r.s.dirty, &r.s.dirtyBloom, r.s.dirtyMin, r.s.dirtyMax, r.s.committedHW, r.s.fsize, first, n)
+}
+
+// Readable reports whether n consecutive committed units starting at first lie
+// inside [metaUnits, s.committedHW) without overlapping s.dirty.
+func (r *ShardCommittedReader) Readable(first node.UnitID, n int) bool {
+	return n > 0 && r.raw(first, n) != nil
+}
+
+// Run returns n consecutive committed units starting at first when they do not
+// overlap s.dirty, or nil otherwise.
+func (r *ShardCommittedReader) Run(first node.UnitID, n int) []byte {
+	raw := r.raw(first, n)
+	if r.s.p.cipher != nil {
+		b, _ := readFrameCommitted(r.s.p, raw, first, n)
+		return b
+	}
+	return raw
+}
+
+// Frame returns the verified (and, when encrypted, decrypted) committed n-unit
+// frame starting at first, rejecting any overlap with s.dirty.
+func (r *ShardCommittedReader) Frame(first node.UnitID, n int) ([]byte, error) {
+	b, _, err := r.FrameTrackVerified(first, n)
+	return b, err
+}
+
+// FrameTrackVerified returns the verified (and, when encrypted, decrypted)
+// committed n-unit frame starting at first, rejecting any overlap with s.dirty.
+func (r *ShardCommittedReader) FrameTrackVerified(first node.UnitID, n int) ([]byte, bool, error) {
+	return readFrameCommittedTrack(r.s.p, r.raw(first, n), first, n)
+}
+
+// ReadJudged copies and re-verifies (or directly decrypts and authenticates)
+// committed frame first+n into dst, rejecting any overlap with s.dirty.
+func (r *ShardCommittedReader) ReadJudged(dst []byte, first node.UnitID, n int) ([]byte, error) {
+	return readJudgedCommitted(r.s.p, dst, r.raw(first, n), first, n)
+}
+
+// ExtentBody returns the verified (and, when encrypted, decrypted) follower
+// payload of committed overflow run head, rejecting any overlap with s.dirty.
+func (r *ShardCommittedReader) ExtentBody(head node.UnitID, hb []byte, length uint64) ([]byte, error) {
+	followers, err := extentFollowers(head, length)
+	if err != nil {
+		return nil, err
+	}
+	return readExtentBodyCommitted(r.s.p, r.raw(head, 1+followers), hb, head, followers, length)
+}
+
+// ExtentBodyJudged copies and re-verifies (or directly decrypts and
+// authenticates) the follower payload of committed overflow run head into dst,
+// rejecting any overlap with s.dirty.
+func (r *ShardCommittedReader) ExtentBodyJudged(dst []byte, head node.UnitID, hb []byte, length uint64) ([]byte, error) {
+	followers, err := extentFollowers(head, length)
+	if err != nil {
+		return nil, err
+	}
+	return readExtentBodyJudgedCommitted(r.s.p, dst, r.raw(head, 1+followers), hb, head, followers, length)
+}
+
+// RunVerified reports whether head's committed extent run digest is already
+// verified and head is absent from s.dirty.
+func (r *ShardCommittedReader) RunVerified(head node.UnitID) bool {
+	if len(r.s.dirty) > 0 && head >= r.s.dirtyMin && head <= r.s.dirtyMax && r.s.dirtyBloom.mayHave(head) {
+		if _, ok := r.s.dirty[head]; ok {
+			return false
+		}
+	}
+	return r.s.p.runVerified.has(head)
+}
+
+// MarkRunVerified is a no-op on ShardCommittedReader: ExtentBody records
+// committed run verifications under the parent pager's writeback seqlock fence.
+func (r *ShardCommittedReader) MarkRunVerified(head node.UnitID) {}
+
 // Writable: allocated by THIS shard after its last savepoint. Frame
 // eligibility rides the head unit — a frame is allocated atomically.
 // One rule over the allocation index, fresh and reused alike: shard
@@ -203,7 +298,16 @@ func (s *Shard) Writable(id node.UnitID, n int) []byte {
 // shard's dirty set, 1 for shard units frozen by a savepoint, and 2
 // for shard units allocated after the last savepoint.
 func (s *Shard) MaxAllocEpoch(first node.UnitID, n int) uint8 {
-	if n <= 0 || len(s.dirty) == 0 {
+	if n <= 0 {
+		return 0
+	}
+	metaHW := node.UnitID(s.p.meta.HighWater)
+	if s.committedHW < metaHW && first < metaHW {
+		if _, last := clampUnitSpan(first, n); last >= s.committedHW {
+			return 2
+		}
+	}
+	if len(s.dirty) == 0 {
 		return 0
 	}
 	if !s.allocAtReady {
@@ -263,10 +367,14 @@ func (s *Shard) MaxAllocEpoch(first node.UnitID, n int) uint8 {
 // has MaxAllocEpoch(id, n) > maxEpoch, or (0, false) when every span is at or
 // below maxEpoch.
 func (s *Shard) FirstAllocEpochAbove(ids []node.UnitID, n int, maxEpoch uint8) (node.UnitID, bool) {
-	if n <= 0 || len(ids) == 0 || maxEpoch >= 2 || len(s.dirty) == 0 {
+	if n <= 0 || len(ids) == 0 || maxEpoch >= 2 {
 		return 0, false
 	}
-	if n == 1 {
+	metaHW := node.UnitID(s.p.meta.HighWater)
+	if s.committedHW >= metaHW && len(s.dirty) == 0 {
+		return 0, false
+	}
+	if n == 1 && s.committedHW >= metaHW {
 		dMin, dMax := s.dirtyMin, s.dirtyMax
 		if !s.allocAtReady {
 			for _, id := range ids {
@@ -370,6 +478,9 @@ func (s *Shard) AllocExtent(contentLen uint64) (node.UnitID, []byte, []byte) {
 // Shadow copies and re-verifies (or directly decrypts and authenticates)
 // frame id into a fresh shard frame, bypassing read and plaintext caches.
 func (s *Shard) Shadow(id node.UnitID, n int) (node.UnitID, []byte, error) {
+	if s.p != nil && s.p.hasPendingRPL {
+		panic("pager: mutation or savepoint after prepareCommit")
+	}
 	if len(s.dirty) > 0 && id >= s.dirtyMin && id <= s.dirtyMax && s.dirtyBloom.mayHave(id) {
 		if b, ok := s.dirty[id]; ok {
 			if exemptOverlaps(s.exempt, id, n) {
@@ -404,12 +515,18 @@ func (s *Shard) Shadow(id node.UnitID, n int) (node.UnitID, []byte, error) {
 
 // Retire records pages the shard's new state no longer references.
 func (s *Shard) Retire(ids ...node.UnitID) {
+	if s.p != nil && s.p.hasPendingRPL {
+		panic("pager: mutation or savepoint after prepareCommit")
+	}
 	s.retired = append(s.retired, ids...)
 }
 
 // RetireRun records n consecutive retired units starting at first without
 // variadic slice allocation across interface boundaries.
 func (s *Shard) RetireRun(first node.UnitID, n int) {
+	if s.p != nil && s.p.hasPendingRPL {
+		panic("pager: mutation or savepoint after prepareCommit")
+	}
 	for i := 0; i < n; i++ {
 		s.retired = append(s.retired, first+node.UnitID(i))
 	}
@@ -433,6 +550,9 @@ func (s *Shard) Save() ShardSavepoint {
 
 // SaveInto opens a savepoint into *sp.
 func (s *Shard) SaveInto(sp *ShardSavepoint) {
+	if s.p != nil && s.p.hasPendingRPL {
+		panic("pager: mutation or savepoint after prepareCommit")
+	}
 	*sp = ShardSavepoint{
 		allocLen: len(s.allocs), retLen: len(s.retired),
 		prevSave: s.saved,
@@ -489,6 +609,9 @@ func (s *Shard) RollbackTo(sp ShardSavepoint) {
 // epoch: fresh units sit at or above p.frozen, and reused units below
 // p.frozen enter p.sinceReused when an outer savepoint is active.
 func (p *Pager) Fold(s *Shard) {
+	if p.hasPendingRPL {
+		panic("pager: mutation or savepoint after prepareCommit")
+	}
 	if len(s.dirty) > 0 {
 		p.noteDirtyRange(s.dirtyMin, s.dirtyMax, len(p.dirty) == 0)
 		p.dirtyBloom.merge(&s.dirtyBloom)
@@ -547,6 +670,7 @@ func (p *Pager) Fold(s *Shard) {
 	s.discarded = s.discarded[:0]
 	s.dirtyMin, s.dirtyMax = 0, 0
 	s.saved = 0
+	s.commReader.s = nil
 	s.p = nil
 	if len(p.shardPool) < 64 {
 		p.shardPool = append(p.shardPool, s)

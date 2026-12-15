@@ -52,7 +52,7 @@ func (t *Tree) DeleteRange(lo, hi []byte) error {
 	// against the completed walk before collapse intentionally retires
 	// unary root wrappers.
 	for _, s := range t.rangeSurvivors {
-		if t.dropSet.any(s.first, s.units) {
+		if t.anyRetired(s.first, s.units) {
 			return t.poison(fmt.Errorf("%w: surviving run %d+%d already retired", ErrCorrupt, s.first, s.units))
 		}
 	}
@@ -183,7 +183,7 @@ func (t *Tree) checkSurvivorNode(id node.UnitID) error {
 	if id == 0 {
 		return fmt.Errorf("%w: surviving child carries null unit id", ErrCorrupt)
 	}
-	if t.dropSet.any(id, t.runUnits) {
+	if t.anyRetired(id, t.runUnits) {
 		return fmt.Errorf("%w: surviving page %d already retired", ErrCorrupt, id)
 	}
 	return nil
@@ -198,7 +198,7 @@ func (t *Tree) checkSurvivorKeyExt(ke node.KeyExtentRef) error {
 	if !ok {
 		return fmt.Errorf("%w: surviving key extent %d: length %d exceeds extent bound", ErrCorrupt, ke.Page, ke.Len)
 	}
-	if t.dropSet.any(ke.Page, 1+followers) {
+	if t.anyRetired(ke.Page, 1+followers) {
 		return fmt.Errorf("%w: surviving key extent %d already retired", ErrCorrupt, ke.Page)
 	}
 	return nil
@@ -209,7 +209,7 @@ func (t *Tree) checkSurvivorValExt(ve node.ExtentRef) error {
 	if !ok {
 		return fmt.Errorf("%w: surviving extent %d: length %d exceeds extent bound", ErrCorrupt, ve.Page, ve.Len)
 	}
-	if t.dropSet.any(ve.Page, 1+followers) {
+	if t.anyRetired(ve.Page, 1+followers) {
 		return fmt.Errorf("%w: surviving extent %d already retired", ErrCorrupt, ve.Page)
 	}
 	return nil

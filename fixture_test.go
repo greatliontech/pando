@@ -194,7 +194,7 @@ func runCoScoped(t *testing.T, db *DB, fns []func() error) bool {
 
 // assertScrubClean runs a full Scrub on db and fails t if Scrub returns an
 // error or reports any fault.
-func assertScrubClean(t testing.TB, db *DB) {
+func assertScrubClean(t testFataller, db *DB) {
 	t.Helper()
 	rep, err := db.Scrub(context.Background())
 	if err != nil || len(rep.Faults) != 0 {

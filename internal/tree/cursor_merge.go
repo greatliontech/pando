@@ -71,6 +71,7 @@ type msgStream struct {
 	prev      node.Msg
 	prevAt    int // split mi for which prev decodes mi-1; -1 = invalid
 	prevOrdAt int // split mi for which run[mi-2] <= run[mi-1] was verified; -1 = unverified
+	epoch     uint8
 }
 
 type mergeCursor struct {
@@ -93,14 +94,16 @@ type mergeCursor struct {
 	// re-seek. Sound for the cursor's life: any tree mutation
 	// invalidates the cursor permanently (gen check), so cached pages
 	// are immutable.
-	leafID    node.UnitID
-	leafPage  []byte
-	seedPage  []byte // transient one-shot root page seeded by Cursor.resolveBuffered
-	seedLeaf  bool
-	leafEpoch uint8
-	seedEpoch uint8
-	grp       int // decoded restart group of leafPage
-	nGrps     int
+	leafID      node.UnitID
+	prunedID    node.UnitID
+	leafPage    []byte
+	seedPage    []byte // transient one-shot root page seeded by Cursor.resolveBuffered
+	seedLeaf    bool
+	leafEpoch   uint8
+	prunedEpoch uint8
+	seedEpoch   uint8
+	grp         int // decoded restart group of leafPage
+	nGrps       int
 
 	key            []byte // message-emission key scratch, owned
 	curKey         []byte // active emitted key (borrows earena on leaf hit, aliases key on message hit)
@@ -141,6 +144,7 @@ func (m *mergeCursor) reset(t *Tree) {
 	m.earena = m.earena[:0]
 	m.li = 0
 	m.leafID, m.leafPage, m.leafEpoch = 0, nil, 0
+	m.prunedID, m.prunedEpoch = 0, 0
 	m.seedPage, m.seedLeaf, m.seedEpoch = nil, false, 0
 	m.grp, m.nGrps = 0, 0
 	if m.key == nil {
@@ -204,6 +208,7 @@ func (m *mergeCursor) releasePages(enc bool) {
 	m.predScratch = m.predScratch[:0]
 	m.predBound = m.predBound[:0]
 	m.leafID, m.leafPage, m.leafEpoch = 0, nil, 0
+	m.prunedID, m.prunedEpoch = 0, 0
 	m.seedPage, m.seedLeaf, m.seedEpoch = nil, false, 0
 	m.curKey, m.val, m.ve = nil, nil, nil
 	m.t = nil
@@ -290,15 +295,19 @@ func (m *mergeCursor) nodeOf(id node.UnitID) (b []byte, isLeaf bool, ep uint8, o
 func (m *mergeCursor) truncate(depth int) {
 	if depth < len(m.lv) {
 		m.minKnown = false
+		if depth == 0 {
+			m.leafID, m.leafPage, m.leafEpoch = 0, nil, 0
+		}
+		m.prunedID, m.prunedEpoch = 0, 0
 		m.runs = m.runs[:m.lv[depth].firstRun]
 		m.lv = m.lv[:depth]
 	}
 }
 
-func (m *mergeCursor) addRun(v runView) {
-	if v.n != 0 {
+func (m *mergeCursor) addRun(v runView, ep uint8) {
+	if v.n != 0 || (v.side && m.t.w != nil) {
 		m.minKnown = false
-		m.runs = append(m.runs, msgStream{run: v, curAt: -1, prevAt: -1, prevOrdAt: -1})
+		m.runs = append(m.runs, msgStream{run: v, curAt: -1, prevAt: -1, prevOrdAt: -1, epoch: ep})
 		if len(m.runs) > m.runsDirty {
 			m.runsDirty = len(m.runs)
 		}
@@ -353,23 +362,34 @@ func (m *mergeCursor) pushLevel(id node.UnitID, b []byte, ep uint8) *mLevel {
 		need++
 	}
 	m.runs = slices.Grow(m.runs, need)
-	m.addRun(run)
+	m.addRun(run, ep)
 	total := run.n
+	sideEp := ep
 	for _, p := range pages {
+		if m.t.w != nil {
+			var herr error
+			sideEp, herr = m.t.stepFrameEpoch(p.ID, sideEp)
+			if herr != nil {
+				m.fail(herr)
+				return lv
+			}
+		}
 		n, err := node.SidecarCount(&m.t.cfg, p.Buf)
 		if err != nil {
 			m.fail(m.t.verdict(p.ID, err))
 			return lv
 		}
-		m.addRun(runView{t: m.t, id: p.ID, page: p.Buf, side: true, n: n})
+		m.addRun(runView{t: m.t, id: p.ID, page: p.Buf, side: true, n: n}, sideEp)
 		total += n
 	}
-	if count := len(m.runs) - lv.firstRun; count > 1 {
-		// A repeated search probes roughly log2(N/count) slots per
-		// run. The merge fold copies up to N entries per run. Wait
-		// until the searches have paid comparable work; a short scan
-		// or a fresh cursor never pays to materialize the whole chain.
-		lv.reseeks = total / bits.Len(uint(total/count))
+	if m.t.w == nil {
+		if count := len(m.runs) - lv.firstRun; count > 1 {
+			// A repeated search probes roughly log2(N/count) slots per
+			// run. The merge fold copies up to N entries per run. Wait
+			// until the searches have paid comparable work; a short scan
+			// or a fresh cursor never pays to materialize the whole chain.
+			lv.reseeks = total / bits.Len(uint(total/count))
+		}
 	}
 	return lv
 }
@@ -387,7 +407,56 @@ func (m *mergeCursor) promote(depth int) bool {
 	m.truncate(depth + 1)
 	m.runs = m.runs[:lv.firstRun]
 	lv.merged = v.msgs
-	m.addRun(v)
+	m.addRun(v, lv.epoch)
+	return true
+}
+
+func (m *mergeCursor) verifyRetainedEpochs() bool {
+	curEp := m.t.rootMaxEpoch
+	for i := range m.lv {
+		lv := &m.lv[i]
+		ep, err := m.t.stepFrameEpoch(lv.id, min(curEp, lv.epoch))
+		if err != nil {
+			m.fail(err)
+			return false
+		}
+		lv.epoch = ep
+		curEp = ep
+		runEnd := len(m.runs)
+		if i+1 < len(m.lv) {
+			runEnd = m.lv[i+1].firstRun
+		}
+		sideEp := ep
+		for j := lv.firstRun; j < runEnd; j++ {
+			s := &m.runs[j]
+			if !s.run.side {
+				s.epoch = ep
+				continue
+			}
+			hopEp, herr := m.t.stepFrameEpoch(s.run.id, min(sideEp, s.epoch))
+			if herr != nil {
+				m.fail(herr)
+				return false
+			}
+			s.epoch = hopEp
+			sideEp = hopEp
+		}
+	}
+	if m.leafID != 0 {
+		ep, err := m.t.stepFrameEpoch(m.leafID, min(curEp, m.leafEpoch))
+		if err != nil {
+			m.fail(err)
+			return false
+		}
+		m.leafEpoch = ep
+	} else if m.prunedID != 0 {
+		ep, err := m.t.stepFrameEpoch(m.prunedID, min(curEp, m.prunedEpoch))
+		if err != nil {
+			m.fail(err)
+			return false
+		}
+		m.prunedEpoch = ep
+	}
 	return true
 }
 
@@ -447,6 +516,8 @@ func (m *mergeCursor) setChild(lv *mLevel, ci int) {
 		return
 	}
 	m.prevGrpChecked = false
+	m.leafID, m.leafPage, m.leafEpoch = 0, nil, 0
+	m.prunedID, m.prunedEpoch = 0, 0
 	lv.effLow, lv.effHigh, lv.effBounds = nil, nil, false
 	if old > 0 && ci == old-1 && lv.curLowSet && ci < lv.nsep {
 		lv.ci = ci
@@ -490,6 +561,9 @@ func (m *mergeCursor) atLeftEdge() bool {
 func (m *mergeCursor) ensureBounds(depth int) ([]byte, []byte, bool) {
 	if depth <= 0 {
 		return nil, nil, true
+	}
+	if m.t.w != nil && !m.verifyRetainedEpochs() {
+		return nil, nil, false
 	}
 	if top := &m.lv[depth-1]; top.effBounds {
 		return top.effLow, top.effHigh, true
@@ -687,6 +761,10 @@ func bufferSeekFallback(bb BufferedBranch, c *node.Config, page []byte, n int, k
 func (m *mergeCursor) seekMsgs(bound []byte) bool {
 	for i := range m.runs {
 		s := &m.runs[i]
+		if s.run.n == 0 {
+			s.mi = 0
+			continue
+		}
 		if bound != nil && s.run.msgs == nil && m.covers(s, bound) {
 			continue
 		}
@@ -799,6 +877,7 @@ func (m *mergeCursor) groupFor(id node.UnitID, b []byte, ep uint8, bound []byte)
 // when entering from the right edge.
 func (m *mergeCursor) landLeaf(b []byte, id node.UnitID, ep uint8, bound []byte, rightEdge bool) bool {
 	m.prevGrpChecked = false
+	m.prunedID, m.prunedEpoch = 0, 0
 	m.leafID, m.leafPage, m.leafEpoch = id, b, ep
 	m.nGrps = node.Groups(b)
 	if m.nGrps == 0 {
@@ -966,10 +1045,15 @@ func (m *mergeCursor) descendFrom(id node.UnitID, bound []byte, rightEdge bool) 
 			return false
 		}
 		if m.sfxActive() && !m.sfx.matchPage(&m.t.cfg, b) {
+			m.leafID, m.leafPage, m.leafEpoch = 0, nil, 0
+			if len(m.lv) > 0 {
+				m.prunedID, m.prunedEpoch = id, ep
+			} else {
+				m.prunedID, m.prunedEpoch = 0, 0
+			}
 			if _, _, ok := m.ensureBounds(len(m.lv)); !ok {
 				return false
 			}
-			m.leafID, m.leafPage, m.leafEpoch = 0, nil, 0
 			m.ents, m.earena = m.ents[:0], m.earena[:0]
 			m.li, m.grp, m.nGrps = 0, 0, 0
 			m.grpDecoded = false
@@ -1270,12 +1354,16 @@ func (m *mergeCursor) position(bound []byte) bool {
 	m.valid = false
 	m.prevGrpChecked = false
 	m.lastFromLeaf = false
+	if m.t.w != nil && !m.verifyRetainedEpochs() {
+		return false
+	}
 	if m.sfxEmpty() || m.boundsEmpty() {
 		return m.checkEmptySuffixRoot()
 	}
 	if m.t.root == 0 {
 		m.truncate(0)
 		m.leafID = 0
+		m.prunedID, m.prunedEpoch = 0, 0
 		return false
 	}
 	// Route through the cached levels while they match.
@@ -1300,7 +1388,6 @@ func (m *mergeCursor) position(bound []byte) bool {
 		}
 		depth++
 		if oldCI >= 0 && ci != oldCI {
-			m.leafID = 0
 			break
 		}
 	}
@@ -1366,6 +1453,9 @@ func (m *mergeCursor) SeekGE(probe []byte) bool {
 func (m *mergeCursor) Next() bool {
 	if !m.live() || !m.valid {
 		m.valid = false
+		return false
+	}
+	if m.t.w != nil && !m.verifyRetainedEpochs() {
 		return false
 	}
 	return m.stepForward()
@@ -1705,6 +1795,9 @@ func (m *mergeCursor) Prev() bool {
 		m.valid = false
 		return false
 	}
+	if m.t.w != nil && !m.verifyRetainedEpochs() {
+		return false
+	}
 	if m.boundsActive() && m.bounds.hasLo && bytes.Compare(m.curKey, m.bounds.lo) <= 0 {
 		m.valid = false
 		return false
@@ -1729,6 +1822,9 @@ func abovePrefix(bound, prefix []byte) bool {
 func (m *mergeCursor) NextLogical() bool {
 	if !m.live() || !m.valid {
 		m.valid = false
+		return false
+	}
+	if m.t.w != nil && !m.verifyRetainedEpochs() {
 		return false
 	}
 	w := m.t.cfg.SuffixWidth

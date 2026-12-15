@@ -872,11 +872,21 @@ func (p *Pager) Encrypted() bool { return p.cipher != nil }
 // VFS returns the pager's underlying storage backend.
 func (p *Pager) VFS() VFS { return p.f }
 
+func (p *Pager) committedReadableHW() node.UnitID {
+	hw := min(node.UnitID(p.meta.HighWater), p.highWater)
+	if p.stagedShrink > 0 {
+		if shw := node.UnitID(p.stagedShrink / UnitSize); shw < hw {
+			hw = shw
+		}
+	}
+	return hw
+}
+
 // FrameTrackVerified returns the verified (and, when encrypted, decrypted)
 // n-unit frame starting at first, plus freshlyVerified=true iff this call
 // itself computed and passed the unencrypted committed trailing XXH3-64 digest.
 func (p *Pager) FrameTrackVerified(first node.UnitID, n int) ([]byte, bool, error) {
-	return p.frameForTrack(p.dirty, &p.dirtyBloom, p.dirtyMin, p.dirtyMax, p.exempt, node.UnitID(p.meta.HighWater), p.fileSize, first, n)
+	return p.frameForTrack(p.dirty, &p.dirtyBloom, p.dirtyMin, p.dirtyMax, p.exempt, p.committedReadableHW(), p.fileSize, first, n)
 }
 
 // RunVerified reports whether head's extent run digest was already
@@ -1058,44 +1068,44 @@ func (p *Pager) extentBodyJudgedFor(dirty map[node.UnitID][]byte, bloom *dirtyBl
 }
 
 func (p *Pager) rawRun(first node.UnitID, n int) []byte {
-	return p.rawRunFor(p.dirty, &p.dirtyBloom, p.dirtyMin, p.dirtyMax, node.UnitID(p.meta.HighWater), p.fileSize, first, n)
+	return p.rawRunFor(p.dirty, &p.dirtyBloom, p.dirtyMin, p.dirtyMax, p.committedReadableHW(), p.fileSize, first, n)
 }
 
 // Readable reports whether n consecutive units starting at first lie
 // inside the open batch's or committed readable bounds.
 func (p *Pager) Readable(first node.UnitID, n int) bool {
-	return p.readableFor(p.dirty, &p.dirtyBloom, p.dirtyMin, p.dirtyMax, p.exempt, node.UnitID(p.meta.HighWater), p.fileSize, first, n)
+	return p.readableFor(p.dirty, &p.dirtyBloom, p.dirtyMin, p.dirtyMax, p.exempt, p.committedReadableHW(), p.fileSize, first, n)
 }
 
 // Run returns n consecutive units starting at first as one contiguous
 // borrowed slice.
 func (p *Pager) Run(first node.UnitID, n int) []byte {
-	return p.runFor(p.dirty, &p.dirtyBloom, p.dirtyMin, p.dirtyMax, p.exempt, node.UnitID(p.meta.HighWater), p.fileSize, first, n)
+	return p.runFor(p.dirty, &p.dirtyBloom, p.dirtyMin, p.dirtyMax, p.exempt, p.committedReadableHW(), p.fileSize, first, n)
 }
 
 // Frame returns the verified (and, when encrypted, decrypted) n-unit frame
 // starting at first.
 func (p *Pager) Frame(first node.UnitID, n int) ([]byte, error) {
-	return p.frameFor(p.dirty, &p.dirtyBloom, p.dirtyMin, p.dirtyMax, p.exempt, node.UnitID(p.meta.HighWater), p.fileSize, first, n)
+	return p.frameFor(p.dirty, &p.dirtyBloom, p.dirtyMin, p.dirtyMax, p.exempt, p.committedReadableHW(), p.fileSize, first, n)
 }
 
 // ReadJudged copies and re-verifies (or directly decrypts and authenticates)
 // frame first+n into dst, bypassing read and plaintext caches.
 func (p *Pager) ReadJudged(dst []byte, first node.UnitID, n int) ([]byte, error) {
-	return p.readJudgedFor(p.dirty, &p.dirtyBloom, p.dirtyMin, p.dirtyMax, p.exempt, node.UnitID(p.meta.HighWater), p.fileSize, dst, first, n)
+	return p.readJudgedFor(p.dirty, &p.dirtyBloom, p.dirtyMin, p.dirtyMax, p.exempt, p.committedReadableHW(), p.fileSize, dst, first, n)
 }
 
 // ExtentBody returns the verified (and, when encrypted, decrypted) follower
 // payload of overflow run head for length bytes.
 func (p *Pager) ExtentBody(head node.UnitID, hb []byte, length uint64) ([]byte, error) {
-	return p.extentBodyFor(p.dirty, &p.dirtyBloom, p.dirtyMin, p.dirtyMax, p.exempt, node.UnitID(p.meta.HighWater), p.fileSize, head, hb, length)
+	return p.extentBodyFor(p.dirty, &p.dirtyBloom, p.dirtyMin, p.dirtyMax, p.exempt, p.committedReadableHW(), p.fileSize, head, hb, length)
 }
 
 // ExtentBodyJudged copies and re-verifies (or directly decrypts and
 // authenticates) the follower payload of overflow run head into dst,
 // bypassing read and plaintext caches.
 func (p *Pager) ExtentBodyJudged(dst []byte, head node.UnitID, hb []byte, length uint64) ([]byte, error) {
-	return p.extentBodyJudgedFor(p.dirty, &p.dirtyBloom, p.dirtyMin, p.dirtyMax, p.exempt, node.UnitID(p.meta.HighWater), p.fileSize, dst, head, hb, length)
+	return p.extentBodyJudgedFor(p.dirty, &p.dirtyBloom, p.dirtyMin, p.dirtyMax, p.exempt, p.committedReadableHW(), p.fileSize, dst, head, hb, length)
 }
 
 // digestOf checks a digest-bearing frame's trailing digest over the
