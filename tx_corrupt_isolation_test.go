@@ -13,54 +13,7 @@ import (
 	"github.com/greatliontech/pando/internal/file"
 	"github.com/greatliontech/pando/internal/node"
 	"github.com/greatliontech/pando/internal/tree"
-	"github.com/zeebo/xxh3"
 )
-
-// mutateDiskFrame reads an n-unit frame at firstUnit from a closed store file,
-// authenticates/decrypts it (when encrypted), lets fn mutate the plaintext
-// payload in place, re-computes its XXH3 frame digest or XAES-256-GCM AEAD
-// trailer, and writes it back to disk so structural invariants can be tested
-// across plain, checksummed, and encrypted stores without tripping digest checks.
-func mutateDiskFrame(t *testing.T, path string, opt Options, firstUnit node.UnitID, unitCount int, fn func(plain []byte)) {
-	t.Helper()
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	frameBytes := unitCount * UnitSize
-	off := int(firstUnit) * UnitSize
-	src := raw[off : off+frameBytes]
-
-	if len(opt.EncryptionKey) > 0 {
-		_, _, ciph, err := file.RecoverStore(
-			raw[:file.EncryptedSlotSize],
-			raw[file.SlotBOffset:file.SlotBOffset+file.EncryptedSlotSize],
-			opt.EncryptionKey,
-		)
-		if err != nil {
-			t.Fatalf("RecoverStore: %v", err)
-		}
-		plain := make([]byte, frameBytes)
-		if err := ciph.OpenFrame(plain, src, uint64(firstUnit), uint32(unitCount)); err != nil {
-			t.Fatalf("OpenFrame(%d+%d): %v", firstUnit, unitCount, err)
-		}
-		fn(plain)
-		sealed := make([]byte, frameBytes)
-		if err := ciph.SealFrame(sealed, plain, uint64(firstUnit), uint32(unitCount)); err != nil {
-			t.Fatalf("SealFrame(%d+%d): %v", firstUnit, unitCount, err)
-		}
-		copy(src, sealed)
-	} else {
-		fn(src)
-		if !opt.NoChecksums {
-			d := xxh3.Hash(src[:frameBytes-8])
-			binary.LittleEndian.PutUint64(src[frameBytes-8:], d)
-		}
-	}
-	if err := os.WriteFile(path, raw, 0o644); err != nil {
-		t.Fatal(err)
-	}
-}
 
 // TestTxMutatingRegistryVerbsPoisonOnCorruption verifies REQ-batch-failure-isolation
 // when Tx.CreateTree, Tx.DropTree, or Tx.DropTreeLenient encounters ErrCorrupt
@@ -592,9 +545,7 @@ func TestReopenedStoreSidecarDepthAndOverlapAcrossModes(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if rep, err := dbOK.Scrub(context.Background()); err != nil || len(rep.Faults) != 0 {
-					t.Fatalf("valid 2-sidecar Scrub: err=%v faults=%v", err, rep.Faults)
-				}
+				assertScrubClean(t, dbOK)
 				if err := dbOK.View(func(tx *Tx) error {
 					tr, err := tx.Tree("buf")
 					if err != nil {

@@ -28,8 +28,15 @@ func cappedPage(src []byte) []byte {
 // ignoring verdicts: the oracle is that each call returns.
 func readEverything(c *Config, page, side []byte) {
 	tc := func(KeyExtentRef, []byte) int { return 0 }
+	msgCheck := func(m Msg) error {
+		if m.Op != 1 && m.Op != 2 {
+			return StructError("bad message op")
+		}
+		return nil
+	}
 	probes := [][]byte{nil, []byte("k00007"), []byte("zzz"), []byte("k")}
 	var kb []byte
+	var loScratch, hiScratch [32]byte
 	sinkE := func([]byte, []byte, *KeyExtentRef, *ExtentRef) {}
 	sinkS := func(Sep) {}
 	switch TypeOf(page) {
@@ -74,10 +81,23 @@ func readEverything(c *Config, page, side []byte) {
 			b.DescendIdx(c, page, k, tc)
 		}
 		b.Ptr0(c, page)
-		for _, ci := range []int{-1, 0, 1, b.SepCount(c, page), b.SepCount(c, page) + 1} {
+		scnt := b.SepCount(c, page)
+		for _, ci := range []int{-1, 0, 1, scnt, scnt + 1} {
 			b.ChildAt(c, page, ci)
+			StepPlainChildFence(c, page, ci, nil, false, nil, false)
+			StepSegregatedChildFence(c, page, ci, nil, false, nil, false)
+			StepBufferedChildFence(c, page, ci, nil, false, nil, false)
+			lo := append(loScratch[:0], "a"...)
+			hi := append(hiScratch[:0], "zzz"...)
+			StepPlainChildFence(c, page, ci, lo, true, hi, true)
+			lo = append(loScratch[:0], "a"...)
+			hi = append(hiScratch[:0], "zzz"...)
+			StepSegregatedChildFence(c, page, ci, lo, true, hi, true)
+			lo = append(loScratch[:0], "a"...)
+			hi = append(hiScratch[:0], "zzz"...)
+			StepBufferedChildFence(c, page, ci, lo, true, hi, true)
 		}
-		for _, i := range []int{0, 1, b.SepCount(c, page) - 1, 5} {
+		for _, i := range []int{0, 1, scnt - 1, 5} {
 			b.SepAt(c, page, i, &kb)
 		}
 		b.DecodeAll(c, page, &kb, sinkS)
@@ -89,6 +109,7 @@ func readEverything(c *Config, page, side []byte) {
 			bb := BranchBuffered{}
 			bb.VerifyQuiescent(c, page, false)
 			bb.VerifyQuiescent(c, page, true)
+			bb.ValidateMessages(c, page, msgCheck)
 			var m0, m1 Msg
 			bb.BufferEndpoints(c, page, &m0, &m1)
 			n, _ := bb.BufferCount(c, page)
@@ -98,7 +119,7 @@ func readEverything(c *Config, page, side []byte) {
 			for _, k := range probes {
 				bb.BufferRead(c, page, k)
 				bb.BufferSeek(c, page, n, k, nil, nil, nil)
-				bb.BufferSeek(c, page, n, k, nil, &m0, &m1)
+				bb.BufferSeek(c, page, n, k, msgCheck, &m0, &m1)
 				bb.CanSpill(c, page, side, Msg{Op: 1, Key: k, Val: []byte("v")})
 			}
 			bb.Sidecar(c, page)
@@ -109,13 +130,15 @@ func readEverything(c *Config, page, side []byte) {
 		}
 	case PageBufferSidecar:
 		AppendBranchChildren(c, page, nil)
+		ValidateSidecarMessages(c, page, msgCheck)
 		var m0, m1 Msg
 		SidecarEndpoints(c, page, &m0, &m1)
 		scnt, _ := SidecarCount(c, page)
 		SidecarNext(page)
 		for _, k := range probes {
 			SidecarRead(c, page, k)
-			SidecarSeek(c, page, scnt, k, nil, &m0, &m1)
+			SidecarSeek(c, page, scnt, k, nil, nil, nil)
+			SidecarSeek(c, page, scnt, k, msgCheck, &m0, &m1)
 		}
 	}
 }
@@ -159,6 +182,25 @@ func builtPages(c *Config) (pages [][]byte, side []byte) {
 			l.Build(c, page, cp.Entries)
 			pages = append(pages, page)
 		}
+	}
+	// > 64 short separators (96 = 95 Built + 1 interior InsertSep) exercising
+	// out-of-order validatePlainCellsTail64 / markPlainSpan64 and quiescent
+	// BranchBuffered fence steppers.
+	seps95 := make([]Sep, 0, 95)
+	splicedSep := Sep{Key: []byte("s0002"), Ptr: 2}
+	for i := 0; i < 96; i++ {
+		if i == 1 {
+			continue
+		}
+		seps95 = append(seps95, Sep{Key: []byte(fmt.Sprintf("s%04d", i*2)), Ptr: UnitID(i + 1)})
+	}
+	for _, b := range []branch{BranchPlain{}, BranchSegregated{}, BranchBuffered{}} {
+		page := make([]byte, c.PageSize)
+		b.Build(c, page, seps95, 1)
+		if ok, err := b.InsertSep(c, page, splicedSep, nil); err != nil || !ok {
+			panic(fmt.Sprintf("%T InsertSep: ok=%v err=%v", b, ok, err))
+		}
+		pages = append(pages, page)
 	}
 	seps := make([]Sep, 0, 40)
 	for i := 0; i < 40; i++ {

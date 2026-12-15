@@ -460,40 +460,6 @@ func TestVisitContextCancellationStopsBeforeNextPage(t *testing.T) {
 	}
 }
 
-type batchEpochPager struct {
-	*memPager
-	batchCalls int
-	siblingSet map[node.UnitID]bool
-}
-
-func (p *batchEpochPager) MaxAllocEpoch(first node.UnitID, n int) uint8 {
-	for i := 0; i < n; i++ {
-		if p.siblingSet[first+node.UnitID(i)] {
-			return 2
-		}
-	}
-	return p.memPager.MaxAllocEpoch(first, n)
-}
-
-func (p *batchEpochPager) Writable(id node.UnitID, n int) []byte {
-	for i := 0; i < n; i++ {
-		if p.siblingSet[id+node.UnitID(i)] {
-			return nil
-		}
-	}
-	return p.memPager.Writable(id, n)
-}
-
-func (p *batchEpochPager) FirstAllocEpochAbove(ids []node.UnitID, n int, maxEpoch uint8) (node.UnitID, bool) {
-	p.batchCalls++
-	for _, id := range ids {
-		if p.MaxAllocEpoch(id, n) > maxEpoch {
-			return id, true
-		}
-	}
-	return 0, false
-}
-
 func TestDelPlainFastPathBatchEpochReachDirtyScrubAndEndpoints(t *testing.T) {
 	t.Run("delPlain-writable-and-partial", func(t *testing.T) {
 		cfg := node.Config{PageSize: 4096, GroupTarget: 8, Checksums: true}
@@ -592,7 +558,8 @@ func TestDelPlainFastPathBatchEpochReachDirtyScrubAndEndpoints(t *testing.T) {
 
 		// 1e. Causal negative controls on writable delPlain fast path:
 		// sibling uncommitted epoch-2 child, foreign writable root page, and writable branch cycle.
-		bp := &batchEpochPager{memPager: newMemPager(), siblingSet: map[node.UnitID]bool{777: true}}
+		bp := newMemPager()
+		bp.markSiblingUnits(777, 1)
 		trSib := NewWriter(cfg, node.LeafInterleaved{}, node.BranchPlain{}, 0, bp, nil)
 		for i := 0; i < 80; i++ {
 			if err := trSib.Put(fmt.Appendf(nil, "s%04d", i), bytes.Repeat([]byte{'a'}, 64)); err != nil {
@@ -688,9 +655,75 @@ func TestDelPlainFastPathBatchEpochReachDirtyScrubAndEndpoints(t *testing.T) {
 		}
 	})
 
+	t.Run("memPager-savepoint-rpl-clone-and-overrides", func(t *testing.T) {
+		mp := newMemPager()
+		mp.reuseRPL = true
+		u1, b1 := mp.AllocFrames(1, 1)
+		u2, b2 := mp.AllocFrames(1, 1)
+		b1[0], b2[0] = 0x11, 0x22
+		mp.commitAll()
+		if mp.MaxAllocEpoch(u1, 1) != 0 || mp.Writable(u1, 1) != nil {
+			t.Fatal("committed unit must be epoch 0 and unwritable")
+		}
+
+		// Retire u1 in batch 2 and commit -> u1 enters FIFO freeQueue.
+		mp.RetireRun(u1, 1)
+		mp.commitAll()
+		if len(mp.freeQueue) != 1 || mp.freeQueue[0] != u1 {
+			t.Fatalf("freeQueue = %v, want [%d]", mp.freeQueue, u1)
+		}
+
+		// Batch 3: pop u1 from freeQueue (epoch 2) + allocate frontier u3 (epoch 2).
+		r1, rb1 := mp.AllocFrames(1, 1)
+		if r1 != u1 || rb1[0] != 0xAA || mp.MaxAllocEpoch(r1, 1) != 2 || mp.Writable(r1, 1) == nil {
+			t.Fatalf("reused u1 state: r1=%d byte=%#x ep=%d writable=%v", r1, rb1[0], mp.MaxAllocEpoch(r1, 1), mp.Writable(r1, 1) != nil)
+		}
+		u3, _ := mp.AllocFrames(1, 1)
+		sp1 := mp.pushSavepoint()
+		// Both reused r1 and pre-savepoint frontier u3 freeze to epoch 1 (Writable == nil).
+		if mp.MaxAllocEpoch(r1, 1) != 1 || mp.Writable(r1, 1) != nil || mp.MaxAllocEpoch(u3, 1) != 1 || mp.Writable(u3, 1) != nil {
+			t.Fatal("sp1 did not freeze pre-savepoint reused and frontier units to epoch 1")
+		}
+
+		u4, _ := mp.AllocFrames(1, 1)
+		mp.Retire(u2)
+		sp2 := mp.pushSavepoint()
+		if mp.MaxAllocEpoch(u4, 1) != 1 || mp.Writable(u4, 1) != nil {
+			t.Fatal("sp2 did not freeze u4 to epoch 1")
+		}
+		u5, _ := mp.AllocFrames(1, 1)
+		if mp.MaxAllocEpoch(u5, 1) != 2 || mp.Writable(u5, 1) == nil {
+			t.Fatal("post-sp2 u5 must be epoch 2 and writable")
+		}
+
+		// Rollback inner sp2: u5 disappears, u4 unfreezes back to epoch 2, r1 & u3 stay at epoch 1.
+		mp.rollbackSavepoint(sp2)
+		if mp.next != u5 || mp.MaxAllocEpoch(u4, 1) != 2 || mp.Writable(u4, 1) == nil || mp.MaxAllocEpoch(r1, 1) != 1 || mp.MaxAllocEpoch(u3, 1) != 1 {
+			t.Fatal("rollbackSavepoint(sp2) epoch restoration mismatch")
+		}
+
+		// Rollback outer sp1: u4 & retirement of u2 unwind, r1 & u3 unfreeze back to epoch 2.
+		mp.rollbackSavepoint(sp1)
+		if mp.next != u4 || mp.retired[u2] != 0 || mp.MaxAllocEpoch(r1, 1) != 2 || mp.Writable(r1, 1) == nil || mp.MaxAllocEpoch(u3, 1) != 2 || mp.Writable(u3, 1) == nil {
+			t.Fatal("rollbackSavepoint(sp1) epoch/retirement unwind mismatch")
+		}
+
+		// Huge untrusted n (O(min(n, len(overrides)))) must run instantaneously without iterating 0..n-1,
+		// and clone() must fork arena + metadata independently.
+		mp.markSiblingUnits(9999, 1)
+		if got := mp.MaxAllocEpoch(1, 1<<30); got != 2 {
+			t.Fatalf("huge span MaxAllocEpoch = %d, want 2", got)
+		}
+		fork := mp.clone()
+		fork.arenaAt(u2)[0] = 0xEE
+		if mp.arenaAt(u2)[0] != 0x22 {
+			t.Fatal("clone() aliased parent chunk buffer")
+		}
+	})
+
 	t.Run("checkNodeFrameRefs-batch-epoch-and-relocate-unmarked", func(t *testing.T) {
 		cfg := node.Config{PageSize: 4096, GroupTarget: 8, Checksums: true}
-		bp := &batchEpochPager{memPager: newMemPager(), siblingSet: map[node.UnitID]bool{}}
+		bp := newMemPager()
 		tr := NewWriter(cfg, node.LeafSegregated{}, node.BranchSegregated{}, 0, bp, nil)
 		for i := 0; i < 320; i++ {
 			if err := tr.Put(fmt.Appendf(nil, "pfx/%05d", i), bytes.Repeat([]byte{'v'}, 48)); err != nil {
@@ -701,18 +734,18 @@ func TestDelPlainFastPathBatchEpochReachDirtyScrubAndEndpoints(t *testing.T) {
 		baseRoot := tr.Root()
 
 		// Clean shadow invokes FirstAllocEpochAbove on branch children.
-		bp.batchCalls = 0
+		bp.batchEpochCalls = 0
 		wClean := NewWriter(cfg, node.LeafSegregated{}, node.BranchSegregated{}, baseRoot, bp, nil)
 		if err := wClean.Put([]byte("pfx/00001"), []byte("updated")); err != nil {
 			t.Fatal(err)
 		}
-		if bp.batchCalls == 0 {
+		if bp.batchEpochCalls == 0 {
 			t.Fatal("expected checkNodeFrameRefs to invoke batchEpochChecker.FirstAllocEpochAbove")
 		}
 
 		// Corrupt committed root's last child to an uncommitted sibling unit -> FirstAllocEpochAbove rejects.
 		sibID, _ := bp.AllocFrames(1, 1)
-		bp.siblingSet[sibID] = true
+		bp.markSiblingUnits(sibID, 1)
 		rawRoot := bp.slice(baseRoot, 1)
 		savedRoot := bytes.Clone(rawRoot)
 		nSep := node.Count(rawRoot)
@@ -973,7 +1006,7 @@ func TestDelPlainFastPathBatchEpochReachDirtyScrubAndEndpoints(t *testing.T) {
 		// DropLenient skip callback re-entering Reach mid-ExtentRefs must preserve hasRetireEpoch/retireMaxEpoch
 		// so a subsequent extent ref on the same committed leaf pointing to an uncommitted sibling epoch-2 unit
 		// is rejected rather than retired!
-		bpDrop := &batchEpochPager{memPager: newMemPager(), siblingSet: map[node.UnitID]bool{}}
+		bpDrop := newMemPager()
 		dropCfg := node.Config{PageSize: 4096, GroupTarget: 8, Checksums: true}
 		wDrop := NewWriter(dropCfg, node.LeafInterleaved{}, node.BranchPlain{}, 0, bpDrop, nil)
 		if err := wDrop.Put([]byte("a/bad"), bytes.Repeat([]byte{'A'}, 5000)); err != nil {
@@ -994,9 +1027,7 @@ func TestDelPlainFastPathBatchEpochReachDirtyScrubAndEndpoints(t *testing.T) {
 			t.Fatalf("expected 2 ValExt refs on dropRoot, got %d", len(extHeads))
 		}
 		sibExt, _, _ := bpDrop.AllocExtent(5000)
-		bpDrop.siblingSet[sibExt] = true
-		bpDrop.siblingSet[sibExt+1] = true
-		bpDrop.siblingSet[sibExt+2] = true
+		bpDrop.markSiblingUnits(sibExt, 3)
 		_, _ = (node.LeafInterleaved{}).RemapExtents(&wDrop.cfg, bpDrop.arenaAt(dropRoot), func(id node.UnitID) (node.UnitID, bool) {
 			if id == extHeads[1] {
 				return sibExt, true

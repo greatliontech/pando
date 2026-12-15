@@ -12,8 +12,6 @@ import (
 	"github.com/greatliontech/pando/internal/node"
 )
 
-func xxh3Sum(b []byte) uint64 { return xxh3.Hash(b) }
-
 // retireCommit builds one batch: allocate fresh pages for root work,
 // retire the given ids, commit. Returns the id of the one page it
 // allocated (the published "root").
@@ -619,7 +617,7 @@ func TestQuarantineCycle(t *testing.T) {
 	// only the cycle guard can reject it.
 	off := int64(tail) * 4096
 	le.PutUint64(rv.durable[off+8:], uint64(tail))
-	le.PutUint64(rv.durable[off+4096-8:], xxh3Sum(rv.durable[off:off+4096-8]))
+	le.PutUint64(rv.durable[off+4096-8:], xxh3.Hash(rv.durable[off:off+4096-8]))
 	copy(rv.volatile[off:off+4096], rv.durable[off:off+4096])
 	rp, err := openOrCreate("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: rv, Checksums: true})
 	if err != nil {
@@ -839,7 +837,7 @@ func TestQuarantineSeqOrder(t *testing.T) {
 	cnt := int(le.Uint16(rv.durable[off+2:]))
 	entOff := off + 16 + int64((cnt-1)*20)
 	le.PutUint64(rv.durable[entOff:], 999)
-	le.PutUint64(rv.durable[off+4096-8:], xxh3Sum(rv.durable[off:off+4096-8]))
+	le.PutUint64(rv.durable[off+4096-8:], xxh3.Hash(rv.durable[off:off+4096-8]))
 	copy(rv.volatile[off:off+4096], rv.durable[off:off+4096])
 	rp, err := openOrCreate("", Options{poisonRecycled: true, MaxSize: 1 << 24, VFS: rv, Checksums: true})
 	if err != nil {

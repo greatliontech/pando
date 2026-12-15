@@ -15,21 +15,6 @@ import (
 	"pgregory.net/rapid"
 )
 
-type countingReader struct {
-	PageReader
-	runs int
-}
-
-func (r *countingReader) Run(first node.UnitID, n int) []byte {
-	r.runs++
-	return r.PageReader.Run(first, n)
-}
-
-func (r *countingReader) Frame(first node.UnitID, n int) ([]byte, error) {
-	r.runs++
-	return r.PageReader.Frame(first, n)
-}
-
 func allTreeLayouts() []layoutCase {
 	return append(layoutCases(),
 		layoutCase{"ivl-buf", node.LeafInterleaved{}, node.BranchBuffered{}},
@@ -102,8 +87,8 @@ func TestEstimateSpanBoundsAndMonotonicity(t *testing.T) {
 				}
 			}
 			mp.commitAll()
-			cr := &countingReader{PageReader: mp}
-			rd := NewReader(cfg, lc.leaf, lc.branch, wt.Root(), cr)
+			mp.resetCounts()
+			rd := NewReader(cfg, lc.leaf, lc.branch, wt.Root(), mp)
 
 			// Verify [nil, hi) == ["", hi) identity.
 			for _, hi := range sampleKeys[2:12] {
@@ -721,8 +706,8 @@ func TestSetSuffixBoundsSkipsDisjointSubtrees(t *testing.T) {
 				t.Fatal(err)
 			}
 			mp.commitAll()
-			cr := &countingReader{PageReader: mp}
-			rd := NewReader(cfg, lc.leaf, lc.branch, wt.Root(), cr)
+			mp.resetCounts()
+			rd := NewReader(cfg, lc.leaf, lc.branch, wt.Root(), mp)
 
 			// Measure full unfiltered scan page reads first.
 			cFull := rd.Cursor()
@@ -730,14 +715,14 @@ func TestSetSuffixBoundsSkipsDisjointSubtrees(t *testing.T) {
 			for ok := cFull.First(); ok; ok = cFull.Next() {
 				fullCount++
 			}
-			fullRuns := cr.runs
+			fullRuns := mp.pageReads()
 			if fullCount != nKeys+1 || fullRuns < 150 {
 				t.Fatalf("fixture: fullCount=%d fullRuns=%d", fullCount, fullRuns)
 			}
 
 			// Filtered scan over [0xF0.., 0xFF..] skips disjoint interior
 			// branch subtrees without touching their child leaves!
-			cr.runs = 0
+			mp.resetCounts()
 			lo, hi := make([]byte, w), bytes.Repeat([]byte{0xff}, w)
 			lo[0] = 0xF0
 			c := rd.Cursor()
@@ -749,12 +734,12 @@ func TestSetSuffixBoundsSkipsDisjointSubtrees(t *testing.T) {
 			if hotCount != 6 || c.Err() != nil {
 				t.Fatalf("filtered forward count=%d err=%v, want 6 nil", hotCount, c.Err())
 			}
-			if cr.runs > fullRuns/4 {
-				t.Fatalf("filtered forward scan read %d pages vs unfiltered %d: failed to skip cold subtrees", cr.runs, fullRuns)
+			if mp.pageReads() > fullRuns/4 {
+				t.Fatalf("filtered forward scan read %d pages vs unfiltered %d: failed to skip cold subtrees", mp.pageReads(), fullRuns)
 			}
 
 			// Reverse filtered scan (Last + Prev) must also skip cold subtrees!
-			cr.runs = 0
+			mp.resetCounts()
 			revCount := 0
 			for ok := c.Last(); ok; ok = c.Prev() {
 				revCount++
@@ -762,25 +747,25 @@ func TestSetSuffixBoundsSkipsDisjointSubtrees(t *testing.T) {
 			if revCount != 6 || c.Err() != nil {
 				t.Fatalf("filtered reverse count=%d err=%v, want 6 nil", revCount, c.Err())
 			}
-			if cr.runs > fullRuns/3 {
-				t.Fatalf("filtered reverse scan read %d pages vs unfiltered %d: failed to skip cold subtrees", cr.runs, fullRuns)
+			if mp.pageReads() > fullRuns/3 {
+				t.Fatalf("filtered reverse scan read %d pages vs unfiltered %d: failed to skip cold subtrees", mp.pageReads(), fullRuns)
 			}
 
 			// Inverted bounds sharing the 8-byte prefix of the 795 cold keys
 			// (loInv[:8] == hiInv[:8] == {0x01, 0..0}, loInv[12] > hiInv[12])
-			// must short-circuit at the root page (cr.runs == 1) without
+			// must short-circuit at the root page (mp.pageReads() == 1) without
 			// descending into [qMin8, qMax8]-matching subtrees.
 			loInv, hiInv := make([]byte, w), make([]byte, w)
 			loInv[0], hiInv[0] = 0x01, 0x01
 			loInv[12], hiInv[12] = 9, 1
 			c.SetSuffixBounds(loInv, hiInv)
-			cr.runs = 0
-			if c.First() || c.Err() != nil || cr.runs != 1 {
-				t.Fatalf("inverted w>8 First() runs=%d err=%v, want 1 nil", cr.runs, c.Err())
+			mp.resetCounts()
+			if c.First() || c.Err() != nil || mp.pageReads() != 1 {
+				t.Fatalf("inverted w>8 First() runs=%d err=%v, want 1 nil", mp.pageReads(), c.Err())
 			}
-			cr.runs = 0
-			if c.Last() || c.Err() != nil || cr.runs != 1 {
-				t.Fatalf("inverted w>8 Last() runs=%d err=%v, want 1 nil", cr.runs, c.Err())
+			mp.resetCounts()
+			if c.Last() || c.Err() != nil || mp.pageReads() != 1 {
+				t.Fatalf("inverted w>8 Last() runs=%d err=%v, want 1 nil", mp.pageReads(), c.Err())
 			}
 
 			// Short-key-only tree: every page carries the empty suffix interval
@@ -800,19 +785,19 @@ func TestSetSuffixBoundsSkipsDisjointSubtrees(t *testing.T) {
 				t.Fatal(err)
 			}
 			mpShort.commitAll()
-			crShort := &countingReader{PageReader: mpShort}
-			rdShort := NewReader(cfg, lc.leaf, lc.branch, wtShort.Root(), crShort)
+			mpShort.resetCounts()
+			rdShort := NewReader(cfg, lc.leaf, lc.branch, wtShort.Root(), mpShort)
 			cShort := rdShort.Cursor()
 			cShort.SetSuffixBounds(nil, bytes.Repeat([]byte{0xff}, w))
 			if cShort.First() || cShort.Err() != nil {
 				t.Fatalf("short-key tree First()=true or err=%v", cShort.Err())
 			}
-			if crShort.runs != 1 {
-				t.Fatalf("short-key tree SetSuffixBounds(nil, 0xFF..FF) read %d pages, want 1 (root only)", crShort.runs)
+			if mpShort.pageReads() != 1 {
+				t.Fatalf("short-key tree SetSuffixBounds(nil, 0xFF..FF) read %d pages, want 1 (root only)", mpShort.pageReads())
 			}
-			crShort.runs = 0
-			if cShort.Last() || cShort.Err() != nil || crShort.runs != 1 {
-				t.Fatalf("short-key tree Last() runs=%d err=%v, want 1 nil", crShort.runs, cShort.Err())
+			mpShort.resetCounts()
+			if cShort.Last() || cShort.Err() != nil || mpShort.pageReads() != 1 {
+				t.Fatalf("short-key tree Last() runs=%d err=%v, want 1 nil", mpShort.pageReads(), cShort.Err())
 			}
 		})
 	}
@@ -1361,12 +1346,11 @@ func TestCallerAliasAndMergeCursorSpecializations(t *testing.T) {
 
 		// 2a. Root !matchPage O(1) short-circuit on active buffered root:
 		// suffixes [200..250] are disjoint from root's [10..90] SuffixBounds.
-		cr := &countingReader{PageReader: mp}
-		rd := NewReader(cfg, node.LeafSegregated{}, node.BranchBuffered{}, wt.Root(), cr)
+		rd := NewReader(cfg, node.LeafSegregated{}, node.BranchBuffered{}, wt.Root(), mp)
 		c := rd.Cursor()
 		c.SetSuffixBounds(mkSfx(200), mkSfx(250))
 		for _, op := range []string{"First", "Last", "SeekGE", "SeekLT"} {
-			cr.runs = 0
+			mp.resetCounts()
 			var ok bool
 			switch op {
 			case "First":
@@ -1378,8 +1362,8 @@ func TestCallerAliasAndMergeCursorSpecializations(t *testing.T) {
 			case "SeekLT":
 				ok = c.SeekLT(mkKey("acct/0250/", 250))
 			}
-			if ok || c.Err() != nil || cr.runs != 1 {
-				t.Fatalf("disjoint buffered root %s: ok=%v err=%v runs=%d, want (false, nil, 1)", op, ok, c.Err(), cr.runs)
+			if ok || c.Err() != nil || mp.pageReads() != 1 {
+				t.Fatalf("disjoint buffered root %s: ok=%v err=%v runs=%d, want (false, nil, 1)", op, ok, c.Err(), mp.pageReads())
 			}
 		}
 

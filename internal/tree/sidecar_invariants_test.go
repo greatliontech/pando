@@ -15,32 +15,6 @@ import (
 // when a quiescent-marked 0x05 branch carries in-page messages or a sidecar link.
 const errHiddenBuffer node.StructError = "type 0x5 page: quiescent branch carries buffered state"
 
-// countingJudgePager wraps memPager and counts ReadJudged invocations so tests
-// can verify exact O(SpillDepth) vs O(1) sidecar adoption copy counts.
-type countingJudgePager struct {
-	*memPager
-	judgedTotal int
-	judgedByID  map[node.UnitID]int
-}
-
-func newCountingJudgePager(mp *memPager) *countingJudgePager {
-	return &countingJudgePager{
-		memPager:   mp,
-		judgedByID: make(map[node.UnitID]int),
-	}
-}
-
-func (p *countingJudgePager) resetCounts() {
-	p.judgedTotal = 0
-	clear(p.judgedByID)
-}
-
-func (p *countingJudgePager) ReadJudged(dst []byte, first node.UnitID, n int) ([]byte, error) {
-	p.judgedTotal++
-	p.judgedByID[first]++
-	return p.memPager.ReadJudged(dst, first, n)
-}
-
 func assertStructVerdict(t *testing.T, what string, err error) {
 	t.Helper()
 	if !errors.Is(err, node.ErrCorrupt) || !errors.Is(err, node.ErrStructure) || !errors.Is(err, ErrCorrupt) {
@@ -551,19 +525,20 @@ func TestSidecarPairwiseAndOwnerOverlapMatrix(t *testing.T) {
 	})
 }
 
-// TestBatchWritableSidecarPrependLinearJudgedCopies proves via countingJudgePager
-// that prepending d sidecars within one write batch incurs 0 ReadJudged copies on
-// already-writable batch sidecars (eliminating O(d^2) re-copies/re-validations),
-// while adopting/prepending onto an inherited committed chain of k sidecars
-// re-judges all k committed frames (and catches post-shadow rot on any tail frame).
+// TestBatchWritableSidecarPrependLinearJudgedCopies proves via memPager's
+// judged-read counters that prepending d sidecars within one write batch incurs
+// 0 ReadJudged copies on already-writable batch sidecars (eliminating O(d^2)
+// re-copies/re-validations), while adopting/prepending onto an inherited
+// committed chain of k sidecars re-judges all k committed frames (and catches
+// post-shadow rot on any tail frame).
 func TestBatchWritableSidecarPrependLinearJudgedCopies(t *testing.T) {
 	const d = 12
 	cfg := node.Config{PageSize: 4096, GroupTarget: 8, SpillDepth: d, Checksums: true}
 	mp := newMemPager()
-	spy := newCountingJudgePager(mp)
+	mp.trackJudged()
 	ll, bl := node.LeafInterleaved{}, node.BranchBuffered{}
 
-	tr := NewWriter(cfg, ll, bl, 0, spy, nil)
+	tr := NewWriter(cfg, ll, bl, 0, mp, nil)
 	// Seed enough keys to split into a buffered branch root.
 	for i := 0; i < 40; i++ {
 		if err := tr.Put([]byte(fmt.Sprintf("seed/%04d", i)), bytes.Repeat([]byte{'s'}, 200)); err != nil {
@@ -573,7 +548,7 @@ func TestBatchWritableSidecarPrependLinearJudgedCopies(t *testing.T) {
 	if node.TypeOf(mp.Run(tr.Root(), 1)) != bl.Type() {
 		t.Fatal("expected buffered branch root")
 	}
-	spy.resetCounts()
+	mp.resetCounts()
 
 	// Drive writes that fill d batch-writable sidecars on the already-writable root
 	// without committing in between!
@@ -594,8 +569,8 @@ func TestBatchWritableSidecarPrependLinearJudgedCopies(t *testing.T) {
 	if maxChain != d {
 		t.Fatalf("reached chain depth %d, want %d", maxChain, d)
 	}
-	if spy.judgedTotal != 0 {
-		t.Fatalf("batch-writable sidecar prepends called ReadJudged %d times, want 0 (not O(d^2))!", spy.judgedTotal)
+	if mp.judgedReads != 0 {
+		t.Fatalf("batch-writable sidecar prepends called ReadJudged %d times, want 0 (not O(d^2))!", mp.judgedReads)
 	}
 
 	// Commit the d-deep chain, lower chain to d-2 via a fresh fixture of k=5 committed sidecars,
@@ -603,15 +578,15 @@ func TestBatchWritableSidecarPrependLinearJudgedCopies(t *testing.T) {
 	// on every committed sidecar!
 	const k = 5
 	mp2, root2, committedChain := buildLinkedBranchTree(t, cfg, k)
-	spy2 := newCountingJudgePager(mp2)
-	tr2 := NewWriter(cfg, ll, bl, root2, spy2, nil)
+	mp2.trackJudged()
+	tr2 := NewWriter(cfg, ll, bl, root2, mp2, nil)
 	// Small Put shadows root2 -> adoptBranchChain must ReadJudged all k committed sidecars once.
 	if err := tr2.Put([]byte("small"), []byte("1")); err != nil {
 		t.Fatal(err)
 	}
 	for _, sid := range committedChain {
-		if spy2.judgedByID[sid] != 1 {
-			t.Fatalf("committed sidecar %d ReadJudged count = %d, want 1", sid, spy2.judgedByID[sid])
+		if mp2.judgedByID[sid] != 1 {
+			t.Fatalf("committed sidecar %d ReadJudged count = %d, want 1", sid, mp2.judgedByID[sid])
 		}
 	}
 
@@ -621,7 +596,7 @@ func TestBatchWritableSidecarPrependLinearJudgedCopies(t *testing.T) {
 	for _, sid := range committedChain {
 		beforeBatchPrepends[sid] = true
 	}
-	spy2.resetCounts()
+	mp2.resetCounts()
 	for i := 0; i < 30; i++ {
 		if err := tr2.Put([]byte(fmt.Sprintf("more/%04d", i)), payload); err != nil {
 			t.Fatal(err)
@@ -635,8 +610,8 @@ func TestBatchWritableSidecarPrependLinearJudgedCopies(t *testing.T) {
 		t.Fatalf("chain len = %d, want >= %d", len(curChain), k+4)
 	}
 	for _, sid := range curChain {
-		if !beforeBatchPrepends[sid] && spy2.judgedByID[sid] != 0 {
-			t.Fatalf("batch-writable prepended sidecar %d was ReadJudged %d times, want 0!", sid, spy2.judgedByID[sid])
+		if !beforeBatchPrepends[sid] && mp2.judgedByID[sid] != 0 {
+			t.Fatalf("batch-writable prepended sidecar %d was ReadJudged %d times, want 0!", sid, mp2.judgedByID[sid])
 		}
 	}
 }
@@ -2461,29 +2436,28 @@ func TestGetInPageBufferedHitValidatesSidecarLinkHeader(t *testing.T) {
 					}
 				}
 				mp.commitAll()
-
-				pr := newPageCountReader(mp)
+				mp.trackReads()
 				// Positive control under buildCfg when sid == validSide: in-page hit reads ONLY 1 page (root, 0 sidecar reads!).
 				if fault == "spill-depth-zero" {
-					rdOK := NewReader(buildCfg, ll, bl, root, pr)
+					rdOK := NewReader(buildCfg, ll, bl, root, mp)
 					v, ok, err := rdOK.Get([]byte("in/0"))
 					if err != nil || !ok || string(v) != "in-val" {
 						t.Fatalf("positive control Get(in/0) = (%q, %v, %v)", v, ok, err)
 					}
-					if pr.total != 1 || pr.reads[validSide] != 0 {
-						t.Fatalf("positive control reads = %d (sidecar=%d), want 1 (sidecar=0)", pr.total, pr.reads[validSide])
+					if mp.pageReads() != 1 || mp.readsByID[validSide] != 0 {
+						t.Fatalf("positive control reads = %d (sidecar=%d), want 1 (sidecar=0)", mp.pageReads(), mp.readsByID[validSide])
 					}
-					pr.reset()
+					mp.resetCounts()
 				}
 
-				rd := NewReader(readCfg, ll, bl, root, pr)
+				rd := NewReader(readCfg, ll, bl, root, mp)
 				if v, ok, err := rd.Get([]byte("in/0")); err == nil {
 					t.Fatalf("Get(in/0) under %s succeeded (%q, %v)", fault, v, ok)
 				} else {
 					assertStructVerdict(t, fault+" Get(in/0)", err)
 				}
-				if pr.reads[validSide] != 0 {
-					t.Fatalf("%s read external sidecar page %d times, want 0", fault, pr.reads[validSide])
+				if mp.readsByID[validSide] != 0 {
+					t.Fatalf("%s read external sidecar page %d times, want 0", fault, mp.readsByID[validSide])
 				}
 			})
 		}

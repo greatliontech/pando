@@ -13,35 +13,6 @@ import (
 	"pgregory.net/rapid"
 )
 
-// pageCountReader wraps a PageReader and records every Frame/Run read by
-// UnitID so tests can assert exact page-level bypasses (not just total reads).
-type pageCountReader struct {
-	PageReader
-	total int
-	reads map[node.UnitID]int
-}
-
-func newPageCountReader(pr PageReader) *pageCountReader {
-	return &pageCountReader{PageReader: pr, reads: make(map[node.UnitID]int)}
-}
-
-func (r *pageCountReader) reset() {
-	r.total = 0
-	clear(r.reads)
-}
-
-func (r *pageCountReader) Run(first node.UnitID, n int) []byte {
-	r.total++
-	r.reads[first]++
-	return r.PageReader.Run(first, n)
-}
-
-func (r *pageCountReader) Frame(first node.UnitID, n int) ([]byte, error) {
-	r.total++
-	r.reads[first]++
-	return r.PageReader.Frame(first, n)
-}
-
 // TestTreeGetRoutingFenceProbe verifies first-descent routing-fence capture
 // and hintProbe short-circuits across all plain layouts and quiescent
 // BranchBuffered trees: lazy SepAt on probe #1, single-leaf probe #2 HIT and
@@ -80,8 +51,8 @@ func TestTreeGetRoutingFenceProbe(t *testing.T) {
 				t.Fatalf("depth = %d, want >= 2", d)
 			}
 
-			pr := newPageCountReader(mp)
-			rd := NewReader(cfg, lc.leaf, lc.branch, wt.Root(), pr)
+			mp.trackReads()
+			rd := NewReader(cfg, lc.leaf, lc.branch, wt.Root(), mp)
 
 			// Probe #1 (middle key): full descent, lazy fence pending (SepAt not yet run).
 			midIdx := nKeys / 2
@@ -89,8 +60,8 @@ func TestTreeGetRoutingFenceProbe(t *testing.T) {
 			if err != nil || !ok || !bytes.Equal(got, vals[midIdx]) {
 				t.Fatalf("Get(%q) = (%q, %v, %v)", keys[midIdx], got, ok, err)
 			}
-			if pr.total < 2 {
-				t.Fatalf("first Get read %d pages, want >= 2", pr.total)
+			if mp.pageReads() < 2 {
+				t.Fatalf("first Get read %d pages, want >= 2", mp.pageReads())
 			}
 			if rd.hintID == 0 || rd.hintBounds || rd.hintFenceState != hintFencePending {
 				t.Fatalf("after 1st descent: hintID=%d hintBounds=%v state=%d", rd.hintID, rd.hintBounds, rd.hintFenceState)
@@ -99,7 +70,7 @@ func TestTreeGetRoutingFenceProbe(t *testing.T) {
 
 			// Probe #2 HIT (same leaf, adjacent key): materializes routing fence from
 			// recorded branch UnitID(s) once, then reads hintLeaf.
-			pr.reset()
+			mp.resetCounts()
 			got, ok, err = rd.Get(keys[midIdx+1])
 			if err != nil || !ok || !bytes.Equal(got, vals[midIdx+1]) {
 				t.Fatalf("Get(%q) = (%q, %v, %v)", keys[midIdx+1], got, ok, err)
@@ -107,17 +78,17 @@ func TestTreeGetRoutingFenceProbe(t *testing.T) {
 			if !rd.hintBounds || rd.hintFenceState != hintFenceNone {
 				t.Fatalf("fence not armed on probe #2: hintBounds=%v state=%d", rd.hintBounds, rd.hintFenceState)
 			}
-			if pr.reads[hintLeaf] != 1 {
-				t.Fatalf("probe #2 HIT hintLeaf reads = %d, want 1", pr.reads[hintLeaf])
+			if mp.readsByID[hintLeaf] != 1 {
+				t.Fatalf("probe #2 HIT hintLeaf reads = %d, want 1", mp.readsByID[hintLeaf])
 			}
 			// Probe #2b HIT (fence already armed): reads ONLY hintLeaf (1 page total, 0 branch reads!).
-			pr.reset()
+			mp.resetCounts()
 			got, ok, err = rd.Get(keys[midIdx])
 			if err != nil || !ok || !bytes.Equal(got, vals[midIdx]) {
 				t.Fatalf("Get(%q) #2b = (%q, %v, %v)", keys[midIdx], got, ok, err)
 			}
-			if pr.total != 1 || pr.reads[hintLeaf] != 1 {
-				t.Fatalf("armed probe HIT reads = %d (hintLeaf=%d), want 1 read of hintLeaf only", pr.total, pr.reads[hintLeaf])
+			if mp.pageReads() != 1 || mp.readsByID[hintLeaf] != 1 {
+				t.Fatalf("armed probe HIT reads = %d (hintLeaf=%d), want 1 read of hintLeaf only", mp.pageReads(), mp.readsByID[hintLeaf])
 			}
 			if !rd.hintHasLo || !rd.hintHasHi {
 				t.Fatalf("interior leaf missing fence bounds: hasLo=%v hasHi=%v", rd.hintHasLo, rd.hintHasHi)
@@ -140,13 +111,13 @@ func TestTreeGetRoutingFenceProbe(t *testing.T) {
 
 			// Probe #3: interior miss proven absent in 1 leaf read.
 			interiorMiss := fmt.Appendf(nil, "k/%06d/pad_for_multi_leaf_split", midIdx*10+5)
-			pr.reset()
+			mp.resetCounts()
 			got, ok, err = rd.Get(interiorMiss)
 			if err != nil || ok || got != nil {
 				t.Fatalf("interior miss Get(%q) = (%q, %v, %v), want absent", interiorMiss, got, ok, err)
 			}
-			if pr.total != 1 || pr.reads[hintLeaf] != 1 || rd.hintMiss != 0 {
-				t.Fatalf("interior miss reads=%d hintLeaf=%d hintMiss=%d, want 1/1/0", pr.total, pr.reads[hintLeaf], rd.hintMiss)
+			if mp.pageReads() != 1 || mp.readsByID[hintLeaf] != 1 || rd.hintMiss != 0 {
+				t.Fatalf("interior miss reads=%d hintLeaf=%d hintMiss=%d, want 1/1/0", mp.pageReads(), mp.readsByID[hintLeaf], rd.hintMiss)
 			}
 
 			// Probe #4: upper leaf-edge gap (lastKey, fenceHi) — strictly above
@@ -155,13 +126,13 @@ func TestTreeGetRoutingFenceProbe(t *testing.T) {
 			if bytes.Compare(upperGap, rd.hintHi) >= 0 {
 				t.Fatalf("upperGap %q not < hintHi %q", upperGap, rd.hintHi)
 			}
-			pr.reset()
+			mp.resetCounts()
 			got, ok, err = rd.Get(upperGap)
 			if err != nil || ok || got != nil {
 				t.Fatalf("upper leaf-edge gap Get(%q) = (%q, %v, %v), want absent", upperGap, got, ok, err)
 			}
-			if pr.total != 1 || pr.reads[hintLeaf] != 1 || rd.hintMiss != 0 {
-				t.Fatalf("upper edge gap reads=%d hintLeaf=%d hintMiss=%d, want 1/1/0", pr.total, pr.reads[hintLeaf], rd.hintMiss)
+			if mp.pageReads() != 1 || mp.readsByID[hintLeaf] != 1 || rd.hintMiss != 0 {
+				t.Fatalf("upper edge gap reads=%d hintLeaf=%d hintMiss=%d, want 1/1/0", mp.pageReads(), mp.readsByID[hintLeaf], rd.hintMiss)
 			}
 
 			// Probe #4b: fenceLo < firstLeafKey (shortened separator); prove lower
@@ -169,13 +140,13 @@ func TestTreeGetRoutingFenceProbe(t *testing.T) {
 			if bytes.Compare(rd.hintLo, firstLeafKey) >= 0 {
 				t.Fatalf("expected shortened separator hintLo %q < firstLeafKey %q", rd.hintLo, firstLeafKey)
 			}
-			pr.reset()
+			mp.resetCounts()
 			got, ok, err = rd.Get(rd.hintLo)
 			if err != nil || ok || got != nil {
 				t.Fatalf("lower leaf-edge gap Get(hintLo=%q) = (%q, %v, %v), want absent", rd.hintLo, got, ok, err)
 			}
-			if pr.total != 1 || pr.reads[hintLeaf] != 1 || rd.hintMiss != 0 {
-				t.Fatalf("lower edge gap reads=%d hintLeaf=%d hintMiss=%d, want 1/1/0", pr.total, pr.reads[hintLeaf], rd.hintMiss)
+			if mp.pageReads() != 1 || mp.readsByID[hintLeaf] != 1 || rd.hintMiss != 0 {
+				t.Fatalf("lower edge gap reads=%d hintLeaf=%d hintMiss=%d, want 1/1/0", mp.pageReads(), mp.readsByID[hintLeaf], rd.hintMiss)
 			}
 
 			// Probe #5: out-of-fence probes (exact key == hintHi AND key < hintLo)
@@ -185,13 +156,13 @@ func TestTreeGetRoutingFenceProbe(t *testing.T) {
 			if hiIdx >= len(keys) {
 				t.Fatalf("no key >= hintHi %q", hiProbe)
 			}
-			pr.reset()
+			mp.resetCounts()
 			got, ok, err = rd.Get(keys[hiIdx])
 			if err != nil || !ok || !bytes.Equal(got, vals[hiIdx]) {
 				t.Fatalf("out-of-fence hi Get(%q) = (%q, %v, %v)", keys[hiIdx], got, ok, err)
 			}
-			if pr.reads[hintLeaf] != 0 {
-				t.Fatalf("out-of-fence hi probe still read old hintLeaf %d (%d times)", hintLeaf, pr.reads[hintLeaf])
+			if mp.readsByID[hintLeaf] != 0 {
+				t.Fatalf("out-of-fence hi probe still read old hintLeaf %d (%d times)", hintLeaf, mp.readsByID[hintLeaf])
 			}
 
 			// Re-arm on keys[midIdx] and test exact key < hintLo skips old hintLeaf.
@@ -206,13 +177,13 @@ func TestTreeGetRoutingFenceProbe(t *testing.T) {
 			if bytes.Compare(loProbe, rd.hintLo) >= 0 {
 				t.Fatalf("keys[0] %q not < hintLo %q", loProbe, rd.hintLo)
 			}
-			pr.reset()
+			mp.resetCounts()
 			got, ok, err = rd.Get(loProbe)
 			if err != nil || !ok || !bytes.Equal(got, vals[0]) {
 				t.Fatalf("out-of-fence lo Get(%q) = (%q, %v, %v)", loProbe, got, ok, err)
 			}
-			if pr.reads[oldHint] != 0 {
-				t.Fatalf("out-of-fence lo probe still read old hintLeaf %d (%d times)", oldHint, pr.reads[oldHint])
+			if mp.readsByID[oldHint] != 0 {
+				t.Fatalf("out-of-fence lo probe still read old hintLeaf %d (%d times)", oldHint, mp.readsByID[oldHint])
 			}
 
 			// Probe #5b: uncorrelated miss hysteresis (hintMiss >= 2) skips copying
@@ -350,8 +321,8 @@ func TestTreeGetRoutingFenceProbe(t *testing.T) {
 			t.Fatal(err)
 		}
 		mp.commitAll()
-		pr := newPageCountReader(mp)
-		rd := NewReader(cfg, node.LeafSegregated{}, node.BranchSegregated{}, wt.Root(), pr)
+		mp.trackReads()
+		rd := NewReader(cfg, node.LeafSegregated{}, node.BranchSegregated{}, wt.Root(), mp)
 		if _, ok, err := rd.Get(keys[n/2]); err != nil || !ok {
 			t.Fatalf("warm Get #1: ok=%v err=%v", ok, err)
 		}
@@ -363,13 +334,13 @@ func TestTreeGetRoutingFenceProbe(t *testing.T) {
 		}
 		exactHi := slices.Clone(rd.hintHi)
 		oldHint := rd.hintID
-		pr.reset()
+		mp.resetCounts()
 		got, ok, err := rd.Get(exactHi)
 		if err != nil || !ok || len(got) != 150 {
 			t.Fatalf("Get(exact hintHi=%q) = (len=%d, ok=%v, err=%v), want present (half-open [lo, hi))", exactHi, len(got), ok, err)
 		}
-		if pr.reads[oldHint] != 0 {
-			t.Fatalf("Get(exact hintHi) still read old hintLeaf %d (%d times)", oldHint, pr.reads[oldHint])
+		if mp.readsByID[oldHint] != 0 {
+			t.Fatalf("Get(exact hintHi) still read old hintLeaf %d (%d times)", oldHint, mp.readsByID[oldHint])
 		}
 	})
 
@@ -449,8 +420,8 @@ func TestTreeGetRoutingFenceProbe(t *testing.T) {
 			t.Fatal("fixture did not produce a 0-separator non-root pass-through branch")
 		}
 
-		pr := newPageCountReader(mp)
-		rd := NewReader(cfg, node.LeafSegregated{}, node.BranchSegregated{}, wt.Root(), pr)
+		mp.trackReads()
+		rd := NewReader(cfg, node.LeafSegregated{}, node.BranchSegregated{}, wt.Root(), mp)
 
 		// Empty key "" works repeatedly alongside the pass-through subtree.
 		for round := 0; round < 3; round++ {
@@ -473,21 +444,21 @@ func TestTreeGetRoutingFenceProbe(t *testing.T) {
 			t.Fatalf("0-sep branch did not inherit grandparent fence: bounds=%v hasLo=%v hasHi=%v", rd.hintBounds, rd.hintHasLo, rd.hintHasHi)
 		}
 		// Deleted key strictly inside [loBound, hiBound) proven absent in 1 leaf read.
-		pr.reset()
+		mp.resetCounts()
 		if got, ok, err := rd.Get(keys[firstInChild+1]); err != nil || ok || got != nil {
 			t.Fatalf("Get(deleted inside 0-sep fence) = (%q, %v, %v)", got, ok, err)
 		}
-		if pr.total != 1 || pr.reads[hintLeaf] != 1 {
-			t.Fatalf("0-sep gap miss reads=%d hintLeaf=%d, want 1/1", pr.total, pr.reads[hintLeaf])
+		if mp.pageReads() != 1 || mp.readsByID[hintLeaf] != 1 {
+			t.Fatalf("0-sep gap miss reads=%d hintLeaf=%d, want 1/1", mp.pageReads(), mp.readsByID[hintLeaf])
 		}
 		// Out-of-fence key >= hiBound skips hintLeaf and finds the right-neighbor key!
 		rightIdx := sort.Search(len(keys), func(i int) bool { return bytes.Compare(keys[i], hiBound) >= 0 })
-		pr.reset()
+		mp.resetCounts()
 		if got, ok, err := rd.Get(keys[rightIdx]); err != nil || !ok || !bytes.Equal(got, val) {
 			t.Fatalf("Get(right neighbor %q) = (len=%d, %v, %v)", keys[rightIdx], len(got), ok, err)
 		}
-		if pr.reads[hintLeaf] != 0 {
-			t.Fatalf("out-of-fence Get read old 0-sep hintLeaf %d (%d times)", hintLeaf, pr.reads[hintLeaf])
+		if mp.readsByID[hintLeaf] != 0 {
+			t.Fatalf("out-of-fence Get read old 0-sep hintLeaf %d (%d times)", hintLeaf, mp.readsByID[hintLeaf])
 		}
 
 		// Cursor.SeekGE / SeekLT through the 0-sep pass-through branch inherits
@@ -496,12 +467,12 @@ func TestTreeGetRoutingFenceProbe(t *testing.T) {
 		if !c.SeekGE(survivor) || !bytes.Equal(c.Key(), survivor) {
 			t.Fatalf("Cursor SeekGE(survivor) = (%v, %q, %v)", c.Valid(), c.Key(), c.Err())
 		}
-		pr.reset()
+		mp.resetCounts()
 		if !c.SeekLT(keys[firstInChild+1]) || !bytes.Equal(c.Key(), survivor) {
 			t.Fatalf("Cursor SeekLT(deleted inside 0-sep fence) = (%v, %q, %v), want %q", c.Valid(), c.Key(), c.Err(), survivor)
 		}
-		if pr.total != 0 || c.fenceState != fenceArmed || !c.fenceHasLo || !c.fenceHasHi {
-			t.Fatalf("Cursor 0-sep fence: reads=%d state=%d hasLo=%v hasHi=%v", pr.total, c.fenceState, c.fenceHasLo, c.fenceHasHi)
+		if mp.pageReads() != 0 || c.fenceState != fenceArmed || !c.fenceHasLo || !c.fenceHasHi {
+			t.Fatalf("Cursor 0-sep fence: reads=%d state=%d hasLo=%v hasHi=%v", mp.pageReads(), c.fenceState, c.fenceHasLo, c.fenceHasHi)
 		}
 		if !c.SeekGE(keys[firstInChild+1]) || !bytes.Equal(c.Key(), keys[rightIdx]) {
 			t.Fatalf("Cursor SeekGE(deleted gap) = (%v, %q, %v), want %q", c.Valid(), c.Key(), c.Err(), keys[rightIdx])
@@ -539,15 +510,16 @@ func TestCursorRoutingFenceSeek(t *testing.T) {
 				t.Fatalf("Load: %v", err)
 			}
 			mp.commitAll()
-			if d := treeDepth(t, wt); d < 2 {
+			d := treeDepth(t, wt)
+			if d < 2 {
 				t.Fatalf("depth = %d, want >= 2", d)
 			}
 
-			pr := newPageCountReader(mp)
-			rd := NewReader(cfg, lc.leaf, lc.branch, wt.Root(), pr)
+			mp.trackReads()
+			rd := NewReader(cfg, lc.leaf, lc.branch, wt.Root(), mp)
 			c := rd.Cursor()
-			if pr.total != 0 {
-				t.Fatalf("Cursor() performed %d reads, want 0", pr.total)
+			if mp.pageReads() != 0 {
+				t.Fatalf("Cursor() performed %d reads, want 0", mp.pageReads())
 			}
 
 			// First SeekGE into an interior leaf: reads root..leaf once.
@@ -558,18 +530,18 @@ func TestCursorRoutingFenceSeek(t *testing.T) {
 			if lc.branch.Type() == node.PageBranchSegBuffer && c.mc != nil {
 				t.Fatal("quiescent BranchBuffered cursor unexpectedly attached mergeCursor")
 			}
-			if pr.total != treeDepth(t, wt) {
-				t.Fatalf("1st SeekGE read %d pages, want exact depth %d (no double root/leaf read)", pr.total, treeDepth(t, wt))
+			if got := mp.pageReads(); got != d {
+				t.Fatalf("1st SeekGE read %d pages, want exact depth %d (no double root/leaf read)", got, d)
 			}
 
 			// Tier 1: correlated SeekGE inside same decoded window: ZERO page reads,
 			// validating and arming the pinned leaf's root-to-leaf fence once.
-			pr.reset()
+			mp.resetCounts()
 			if !c.SeekGE(keys[mid]) || !bytes.Equal(c.Key(), keys[mid]) {
 				t.Fatalf("in-window SeekGE exact = (%v, %q, %v)", c.Valid(), c.Key(), c.Err())
 			}
-			if pr.total != 0 || c.fenceState != fenceArmed {
-				t.Fatalf("in-window SeekGE reads=%d fenceState=%d, want 0/fenceArmed", pr.total, c.fenceState)
+			if mp.pageReads() != 0 || c.fenceState != fenceArmed {
+				t.Fatalf("in-window SeekGE reads=%d fenceState=%d, want 0/fenceArmed", mp.pageReads(), c.fenceState)
 			}
 
 			// Tier 2: cross-group seek within the same pinned leaf lazily arms
@@ -579,12 +551,12 @@ func TestCursorRoutingFenceSeek(t *testing.T) {
 			if nearIdx < 0 {
 				nearIdx = mid + 5
 			}
-			pr.reset()
+			mp.resetCounts()
 			if !c.SeekGE(keys[nearIdx]) || !bytes.Equal(c.Key(), keys[nearIdx]) {
 				t.Fatalf("same-leaf cross-group SeekGE = (%v, %q, %v)", c.Valid(), c.Key(), c.Err())
 			}
-			if pr.total != 0 {
-				t.Fatalf("same-leaf cross-group SeekGE read %d pages, want 0", pr.total)
+			if mp.pageReads() != 0 {
+				t.Fatalf("same-leaf cross-group SeekGE read %d pages, want 0", mp.pageReads())
 			}
 			if c.fenceState != fenceArmed || !c.fenceHasLo || !c.fenceHasHi {
 				t.Fatalf("cursor fence not armed on cross-group seek: state=%d hasLo=%v hasHi=%v", c.fenceState, c.fenceHasLo, c.fenceHasHi)
@@ -600,49 +572,49 @@ func TestCursorRoutingFenceSeek(t *testing.T) {
 			}
 
 			// Correlated SeekGE to firstIdx of the SAME leaf: ZERO page reads!
-			pr.reset()
+			mp.resetCounts()
 			if !c.SeekGE(keys[firstIdx]) || !bytes.Equal(c.Key(), keys[firstIdx]) {
 				t.Fatalf("same-leaf SeekGE(firstIdx) = (%v, %q, %v)", c.Valid(), c.Key(), c.Err())
 			}
-			if pr.total != 0 {
-				t.Fatalf("cross-group same-leaf SeekGE read %d pages, want 0", pr.total)
+			if mp.pageReads() != 0 {
+				t.Fatalf("cross-group same-leaf SeekGE read %d pages, want 0", mp.pageReads())
 			}
 			// Lower leaf-edge gap [fenceLo, firstKey) while grp == 0: ZERO page reads!
 			if bytes.Compare(leafLo, keys[firstIdx]) >= 0 {
 				t.Fatalf("expected shortened separator leafLo %q < keys[firstIdx] %q", leafLo, keys[firstIdx])
 			}
-			pr.reset()
+			mp.resetCounts()
 			if !c.SeekGE(leafLo) || !bytes.Equal(c.Key(), keys[firstIdx]) {
 				t.Fatalf("lower-edge SeekGE(leafLo) = (%v, %q, %v), want %q", c.Valid(), c.Key(), c.Err(), keys[firstIdx])
 			}
-			if pr.total != 0 {
-				t.Fatalf("lower-edge SeekGE read %d pages, want 0", pr.total)
+			if mp.pageReads() != 0 {
+				t.Fatalf("lower-edge SeekGE read %d pages, want 0", mp.pageReads())
 			}
 
 			// SeekGE to lastIdx of pinned leaf (cross-group), then SeekLT in upper gap
 			// (lastKey, fenceHi) with grp+win == nGrps: ZERO page reads!
-			pr.reset()
+			mp.resetCounts()
 			if !c.SeekGE(keys[lastIdx]) || !bytes.Equal(c.Key(), keys[lastIdx]) {
 				t.Fatalf("same-leaf SeekGE(lastIdx) = (%v, %q, %v)", c.Valid(), c.Key(), c.Err())
 			}
-			if pr.total != 0 {
-				t.Fatalf("same-leaf SeekGE(lastIdx) read %d pages, want 0", pr.total)
+			if mp.pageReads() != 0 {
+				t.Fatalf("same-leaf SeekGE(lastIdx) read %d pages, want 0", mp.pageReads())
 			}
 			upperGap := append(slices.Clone(keys[lastIdx]), 'z')
-			pr.reset()
+			mp.resetCounts()
 			if !c.SeekLT(upperGap) || !bytes.Equal(c.Key(), keys[lastIdx]) {
 				t.Fatalf("upper-edge SeekLT = (%v, %q, %v), want %q", c.Valid(), c.Key(), c.Err(), keys[lastIdx])
 			}
-			if pr.total != 0 {
-				t.Fatalf("upper-edge SeekLT read %d pages, want 0", pr.total)
+			if mp.pageReads() != 0 {
+				t.Fatalf("upper-edge SeekLT read %d pages, want 0", mp.pageReads())
 			}
 			// In-window SeekLT on exact key inside pinned leaf: ZERO page reads!
-			pr.reset()
+			mp.resetCounts()
 			if !c.SeekLT(keys[lastIdx]) || !bytes.Equal(c.Key(), keys[lastIdx-1]) {
 				t.Fatalf("in-window SeekLT(lastIdx) = (%v, %q, %v), want %q", c.Valid(), c.Key(), c.Err(), keys[lastIdx-1])
 			}
-			if pr.total != 0 {
-				t.Fatalf("in-window SeekLT read %d pages, want 0", pr.total)
+			if mp.pageReads() != 0 {
+				t.Fatalf("in-window SeekLT read %d pages, want 0", mp.pageReads())
 			}
 
 			// Upper leaf-edge gap SeekGE(upperGap) must step via nextLeaf() to keys[lastIdx+1]!
@@ -750,9 +722,9 @@ func TestCursorRoutingFenceSeek(t *testing.T) {
 			if !c2.SeekGE(keys[lastIdx]) || c2.fenceMiss != 0 {
 				t.Fatalf("same-leaf landing did not re-arm fenceMiss: valid=%v fenceMiss=%d", c2.Valid(), c2.fenceMiss)
 			}
-			pr.reset()
-			if !c2.SeekGE(keys[firstIdx]) || pr.total != 0 || c2.fenceState != fenceArmed {
-				t.Fatalf("post-rearm cross-group seek: valid=%v reads=%d state=%d", c2.Valid(), pr.total, c2.fenceState)
+			mp.resetCounts()
+			if !c2.SeekGE(keys[firstIdx]) || mp.pageReads() != 0 || c2.fenceState != fenceArmed {
+				t.Fatalf("post-rearm cross-group seek: valid=%v reads=%d state=%d", c2.Valid(), mp.pageReads(), c2.fenceState)
 			}
 			// Also verify First(), Last(), cross-group Next() (nextSlow), and cross-group Prev() (prevSlow)
 			// each re-arm fenceMiss = 0 after 2 uncorrelated misses!
@@ -816,7 +788,7 @@ func TestCursorRoutingFenceSeek(t *testing.T) {
 			winFirst := slices.Clone(cw.key(0))
 			winMid := slices.Clone(cw.key(len(cw.ents) / 2))
 			winLast := slices.Clone(cw.key(len(cw.ents) - 1))
-			pr.reset()
+			mp.resetCounts()
 			if !cw.SeekGE(winLast) || !bytes.Equal(cw.Key(), winLast) {
 				t.Fatalf("widened Tier 1 SeekGE(winLast) = (%v, %q, %v)", cw.Valid(), cw.Key(), cw.Err())
 			}
@@ -829,8 +801,8 @@ func TestCursorRoutingFenceSeek(t *testing.T) {
 			if !cw.SeekGE(winFirst) || !bytes.Equal(cw.Key(), winFirst) {
 				t.Fatalf("widened Tier 1 SeekGE(winFirst) = (%v, %q, %v)", cw.Valid(), cw.Key(), cw.Err())
 			}
-			if pr.total != 0 {
-				t.Fatalf("widened Tier 1 seeks read %d pages, want 0", pr.total)
+			if mp.pageReads() != 0 {
+				t.Fatalf("widened Tier 1 seeks read %d pages, want 0", mp.pageReads())
 			}
 			// Now advance via Next() from keys[firstIdx] to reach a widened window
 			// ending at the leaf's last group (c.grp > 0 && c.grp+c.win == c.nGrps && c.win > 1).
@@ -845,12 +817,12 @@ func TestCursorRoutingFenceSeek(t *testing.T) {
 			if cw.grp <= 0 || cw.win <= 1 || cw.grp+cw.win != cw.nGrps {
 				t.Fatalf("expected widened tail window: grp=%d win=%d nGrps=%d", cw.grp, cw.win, cw.nGrps)
 			}
-			pr.reset()
+			mp.resetCounts()
 			if !cw.SeekLT(upperGap) || !bytes.Equal(cw.Key(), keys[lastIdx]) {
 				t.Fatalf("widened tail Tier 2 SeekLT(upperGap) = (%v, %q, %v), want %q", cw.Valid(), cw.Key(), cw.Err(), keys[lastIdx])
 			}
-			if pr.total != 0 {
-				t.Fatalf("widened tail Tier 2 SeekLT read %d pages, want 0", pr.total)
+			if mp.pageReads() != 0 {
+				t.Fatalf("widened tail Tier 2 SeekLT read %d pages, want 0", mp.pageReads())
 			}
 		})
 	}
@@ -956,8 +928,8 @@ func TestQuiescentBranchBufferedBypass(t *testing.T) {
 			}
 
 			// 1. Read-only view caches quiescence on first Get and bypasses to getPlain + hintProbe.
-			pr := newPageCountReader(mp)
-			rd := NewReader(cfg, leaf, node.BranchBuffered{}, wt.Root(), pr)
+			mp.trackReads()
+			rd := NewReader(cfg, leaf, node.BranchBuffered{}, wt.Root(), mp)
 			if _, ok, err := rd.Get(keys[200]); err != nil || !ok {
 				t.Fatalf("1st Get: ok=%v err=%v", ok, err)
 			}
@@ -967,28 +939,28 @@ func TestQuiescentBranchBufferedBypass(t *testing.T) {
 			if _, ok, err := rd.Get(keys[201]); err != nil || !ok {
 				t.Fatalf("2nd correlated Get: ok=%v err=%v", ok, err)
 			}
-			pr.reset()
+			mp.resetCounts()
 			if _, ok, err := rd.Get(keys[200]); err != nil || !ok {
 				t.Fatalf("3rd correlated Get: ok=%v err=%v", ok, err)
 			}
-			if pr.total != 1 || pr.reads[rd.hintID] != 1 {
-				t.Fatalf("quiescent armed Get reads=%d hintLeaf=%d, want 1/1", pr.total, pr.reads[rd.hintID])
+			if mp.pageReads() != 1 || mp.readsByID[rd.hintID] != 1 {
+				t.Fatalf("quiescent armed Get reads=%d hintLeaf=%d, want 1/1", mp.pageReads(), mp.readsByID[rd.hintID])
 			}
 			// Cursor opened after Get inherits cached quiescence immediately (0 reads on Reset, plain path).
-			pr.reset()
+			mp.resetCounts()
 			c := rd.Cursor()
-			if pr.total != 0 || c.bufMode != bufModePlain || c.mc != nil {
-				t.Fatalf("cached quiescent Cursor: reads=%d bufMode=%d mc=%v", pr.total, c.bufMode, c.mc)
+			if mp.pageReads() != 0 || c.bufMode != bufModePlain || c.mc != nil {
+				t.Fatalf("cached quiescent Cursor: reads=%d bufMode=%d mc=%v", mp.pageReads(), c.bufMode, c.mc)
 			}
 			if !c.SeekGE(keys[200]) || !bytes.Equal(c.Key(), keys[200]) {
 				t.Fatalf("quiescent Cursor SeekGE: valid=%v err=%v", c.Valid(), c.Err())
 			}
-			pr.reset()
+			mp.resetCounts()
 			if !c.SeekGE(keys[201]) || !bytes.Equal(c.Key(), keys[201]) {
 				t.Fatalf("quiescent Cursor 2nd SeekGE: valid=%v err=%v", c.Valid(), c.Err())
 			}
-			if pr.total != 0 {
-				t.Fatalf("quiescent Cursor correlated SeekGE read %d pages, want 0", pr.total)
+			if mp.pageReads() != 0 {
+				t.Fatalf("quiescent Cursor correlated SeekGE read %d pages, want 0", mp.pageReads())
 			}
 
 			// 2. CRITICAL NEGATIVE CONTROL (writable-tx delBuffered):
@@ -1212,15 +1184,15 @@ func TestQuiescentBranchBufferedBypass(t *testing.T) {
 		mp.commitAll()
 
 		// Quiescent: SetSuffixBounds before first seek (both matching and disjoint).
-		pr := newPageCountReader(mp)
-		rdQ := NewReader(cfg, node.LeafSegregated{}, node.BranchBuffered{}, tr.Root(), pr)
+		mp.trackReads()
+		rdQ := NewReader(cfg, node.LeafSegregated{}, node.BranchBuffered{}, tr.Root(), mp)
 		cQ := rdQ.Cursor()
 		var lo, hi [8]byte
 		binary.BigEndian.PutUint64(lo[:], 120)
 		binary.BigEndian.PutUint64(hi[:], 129)
 		cQ.SetSuffixBounds(lo[:], hi[:])
-		if pr.total != 0 {
-			t.Fatalf("SetSuffixBounds before first seek read %d pages, want 0", pr.total)
+		if mp.pageReads() != 0 {
+			t.Fatalf("SetSuffixBounds before first seek read %d pages, want 0", mp.pageReads())
 		}
 		count := 0
 		for ok := cQ.First(); ok; ok = cQ.Next() {
@@ -1240,8 +1212,8 @@ func TestQuiescentBranchBufferedBypass(t *testing.T) {
 			t.Fatal(err)
 		}
 		mp.commitAll()
-		prD := newPageCountReader(mp)
-		rdD := NewReader(cfg, node.LeafSegregated{}, node.BranchBuffered{}, wtD.Root(), prD)
+		mp.resetCounts()
+		rdD := NewReader(cfg, node.LeafSegregated{}, node.BranchBuffered{}, wtD.Root(), mp)
 		cD := rdD.Cursor()
 		var disLo, disHi [8]byte
 		binary.BigEndian.PutUint64(disLo[:], 900)
@@ -1250,8 +1222,8 @@ func TestQuiescentBranchBufferedBypass(t *testing.T) {
 		if cD.First() || cD.Err() != nil {
 			t.Fatalf("dirty disjoint suffix First: valid=%v err=%v", cD.Valid(), cD.Err())
 		}
-		if prD.total != 1 {
-			t.Fatalf("dirty disjoint suffix First read %d pages, want 1 (no double root read)", prD.total)
+		if mp.pageReads() != 1 {
+			t.Fatalf("dirty disjoint suffix First read %d pages, want 1 (no double root read)", mp.pageReads())
 		}
 		cD2 := rdD.Cursor()
 		cD2.SetSuffixBounds(lo[:], hi[:])
@@ -1266,11 +1238,11 @@ func TestQuiescentBranchBufferedBypass(t *testing.T) {
 		// Corrupt root page: Cursor() does 0 reads; each positioning op fails with ErrCorrupt in 1 read.
 		mp.arenaAt(wtD.Root())[0] ^= 0xff
 		for _, op := range []string{"First", "Last", "SeekGE", "SeekLT"} {
-			prC := newPageCountReader(mp)
-			rdC := NewReader(cfg, node.LeafSegregated{}, node.BranchBuffered{}, wtD.Root(), prC)
+			mp.resetCounts()
+			rdC := NewReader(cfg, node.LeafSegregated{}, node.BranchBuffered{}, wtD.Root(), mp)
 			cC := rdC.Cursor()
-			if prC.total != 0 || cC.Err() != nil {
-				t.Fatalf("%s: Cursor() reads=%d err=%v, want 0/nil", op, prC.total, cC.Err())
+			if mp.pageReads() != 0 || cC.Err() != nil {
+				t.Fatalf("%s: Cursor() reads=%d err=%v, want 0/nil", op, mp.pageReads(), cC.Err())
 			}
 			var ok bool
 			switch op {
@@ -1283,8 +1255,8 @@ func TestQuiescentBranchBufferedBypass(t *testing.T) {
 			case "SeekLT":
 				ok = cC.SeekLT([]byte("key/0010"))
 			}
-			if ok || !errors.Is(cC.Err(), ErrCorrupt) || prC.total != 1 {
-				t.Fatalf("%s on corrupt root: ok=%v err=%v reads=%d, want false/ErrCorrupt/1", op, ok, cC.Err(), prC.total)
+			if ok || !errors.Is(cC.Err(), ErrCorrupt) || mp.pageReads() != 1 {
+				t.Fatalf("%s on corrupt root: ok=%v err=%v reads=%d, want false/ErrCorrupt/1", op, ok, cC.Err(), mp.pageReads())
 			}
 		}
 	})

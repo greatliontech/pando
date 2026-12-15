@@ -13,27 +13,6 @@ import (
 	"time"
 )
 
-// stallCommitter occupies the committer with an update that waits
-// for release: everything submitted after it queues behind it.
-// Returns once the stall is running; stalled closes when the stall
-// update has returned.
-func stallCommitter(db *DB) (release func(), stalled <-chan struct{}) {
-	started := make(chan struct{})
-	gate := make(chan struct{})
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		_ = db.Update(context.Background(), func(*Tx) error {
-			close(started)
-			<-gate
-			return nil
-		})
-	}()
-	<-started
-	var once sync.Once
-	return func() { once.Do(func() { close(gate) }) }, done
-}
-
 // TestCloseStopsMaintenance pins Close's shutdown of the engine-owned
 // loop: after Close no loop is registered — a loop outliving Close
 // would tick against a closed pager. (The stop joins the loop's
@@ -683,9 +662,7 @@ func TestLifecycleCloseAndWaitMatrix(t *testing.T) {
 					t.Fatalf("reopen ReadOnly: %v", err)
 				}
 				defer verifyDB.Close()
-				if rep, err := verifyDB.Scrub(context.Background()); err != nil || len(rep.Faults) != 0 {
-					t.Fatalf("reopen Scrub = (%+v, %v)", rep, err)
-				}
+				assertScrubClean(t, verifyDB)
 				if err := verifyDB.View(func(tx *Tx) error {
 					trA, _ := tx.Tree("a")
 					trB, _ := tx.Tree("b")

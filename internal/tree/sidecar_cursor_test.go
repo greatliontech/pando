@@ -244,8 +244,10 @@ func TestSidecarCursorLifetime(t *testing.T) {
 	if err != nil || len(msg.Val) != 12 {
 		t.Fatalf("tail message: %v, %v", msg, err)
 	}
-	r := newPageCountReader(tr.r)
-	tr = NewReader(tr.cfg, tr.leaf, tr.branch, tr.Root(), r)
+	mp := tr.r.(*memPager)
+	mp.traceReads = true
+	mp.trackReads()
+	tr = NewReader(tr.cfg, tr.leaf, tr.branch, tr.Root(), mp)
 	c := tr.Cursor()
 	above := append(bytes.Clone(msg.Key), 0)
 	check := func(ok bool) {
@@ -260,7 +262,7 @@ func TestSidecarCursorLifetime(t *testing.T) {
 	}
 	check(c.SeekLT(above))
 	for _, id := range chain {
-		if n := r.reads[id]; n != 1 {
+		if n := mp.readsByID[id]; n != 1 {
 			t.Fatalf("initial predecessor read sidecar %d %d times", id, n)
 		}
 	}
@@ -482,18 +484,6 @@ func BenchmarkDeepSidecarCursor(b *testing.B) {
 	}
 }
 
-// The checksummed fixture reads every node and sidecar through Frame.
-// Trace only the untimed pass; the benchmark uses the original reader.
-type deepGetTrace struct {
-	PageReader
-	ids []node.UnitID
-}
-
-func (r *deepGetTrace) Frame(id node.UnitID, n int) ([]byte, error) {
-	r.ids = append(r.ids, id)
-	return r.PageReader.Frame(id, n)
-}
-
 type deepGetCase struct {
 	name   string
 	keys   [][]byte
@@ -556,8 +546,11 @@ func deepGetFixture(tb testing.TB) (*Tree, []deepGetCase) {
 		{"Leaf", leaf, 11, true},
 		{"Miss", miss, 11, false},
 	}
-	trace := &deepGetTrace{PageReader: tr.r}
-	rd := NewReader(tr.cfg, tr.leaf, tr.branch, tr.Root(), trace)
+	// The checksummed fixture reads every node and sidecar through Frame.
+	// Trace only the untimed pass; clear traceReads before returning to the benchmark.
+	mp := tr.r.(*memPager)
+	mp.traceReads = true
+	rd := NewReader(tr.cfg, tr.leaf, tr.branch, tr.Root(), mp)
 	for _, tc := range cases {
 		for i, key := range tc.keys {
 			if tc.frames == len(path) {
@@ -566,17 +559,19 @@ func deepGetFixture(tb testing.TB) (*Tree, []deepGetCase) {
 				child := tr.r.Run(path[9], tr.runUnits)
 				path[10] = descend(tr.branch, &tr.cfg, child, leaf[i], nil)
 			}
-			trace.ids = trace.ids[:0]
+			mp.readTrace = mp.readTrace[:0]
 			v, ok, err := rd.Get(key)
 			value, live := want[string(key)]
 			if err != nil || live != tc.hit || ok != live || string(v) != value || (!ok && v != nil) {
 				tb.Fatalf("%s Get(%x) = %x,%v,%v; want %x,%v", tc.name, key, v, ok, err, value, tc.hit)
 			}
-			if !slices.Equal(trace.ids, path[:tc.frames]) {
-				tb.Fatalf("%s Get(%x) read %v, want %v", tc.name, key, trace.ids, path[:tc.frames])
+			if !slices.Equal(mp.readTrace, path[:tc.frames]) {
+				tb.Fatalf("%s Get(%x) read %v, want %v", tc.name, key, mp.readTrace, path[:tc.frames])
 			}
 		}
 	}
+	mp.traceReads = false
+	mp.readTrace = nil
 	return tr, cases
 }
 

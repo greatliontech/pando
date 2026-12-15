@@ -181,31 +181,6 @@ func TestRelocateContent(t *testing.T) {
 	}
 }
 
-// licensedWriter audits the pre-flight contract: every allocation a
-// relocation walk performs must be licensed by a prior canAlloc grant
-// (grants license their n pages). An allocation exceeding the
-// licensed total is exactly the unproven-placement class — it would
-// fall through to frontier growth or eat a reservation in production.
-type licensedWriter struct {
-	*memPager
-	licensed, taken int
-}
-
-func (w *licensedWriter) AllocFrames(frames, frameUnits int) (node.UnitID, []byte) {
-	w.taken += frames * frameUnits
-	return w.memPager.AllocFrames(frames, frameUnits)
-}
-
-func (w *licensedWriter) AllocExtent(n uint64) (node.UnitID, []byte, []byte) {
-	w.taken += node.ExtentRunUnits(n)
-	return w.memPager.AllocExtent(n)
-}
-
-func (w *licensedWriter) Shadow(id node.UnitID, n int) (node.UnitID, []byte, error) {
-	w.taken += n
-	return w.memPager.Shadow(id, n)
-}
-
 // TestRelocatePartialSteps: relocation under a hostile allocator —
 // refusals at arbitrary points, tiny budgets — must stop cleanly
 // every time: whatever moved stays reachable, nothing dangles, and
@@ -238,8 +213,9 @@ func TestRelocatePartialSteps(t *testing.T) {
 					t.Fatal("fixture armed no above-bound sidecars; the sidecar relocation path is unexercised")
 				}
 			}
-			lw := &licensedWriter{memPager: m}
-			tr = NewWriter(cfg, lc.leaf, lc.branch, tr.Root(), lw, nil)
+			m.takenUnits = 0
+			licensed := 0
+			tr = NewWriter(cfg, lc.leaf, lc.branch, tr.Root(), m, nil)
 			rng := rand.New(rand.NewPCG(0x9A57, 13))
 			// A finite simulated pool is the faithful hostile model:
 			// grants consume it (so exhaustion strikes at arbitrary
@@ -251,7 +227,7 @@ func TestRelocatePartialSteps(t *testing.T) {
 			hostile := func(n, reserveFrames, frameUnits int) bool {
 				if pool >= n+reserveFrames*frameUnits {
 					pool -= n
-					lw.licensed += n
+					licensed += n
 					return true
 				}
 				return false
@@ -261,8 +237,8 @@ func TestRelocatePartialSteps(t *testing.T) {
 				if _, _, err := tr.RelocateRange(bound, ^node.UnitID(0), 40, hostile, nil); err != nil {
 					t.Fatalf("step %d: %v", step, err)
 				}
-				if lw.taken > lw.licensed {
-					t.Fatalf("step %d: %d pages allocated with only %d licensed — an unproven placement", step, lw.taken, lw.licensed)
+				if m.takenUnits > licensed {
+					t.Fatalf("step %d: %d pages allocated with only %d licensed — an unproven placement", step, m.takenUnits, licensed)
 				}
 				// Full content audit after EVERY partial step.
 				for k, want := range oracle {
@@ -273,9 +249,9 @@ func TestRelocatePartialSteps(t *testing.T) {
 				}
 			}
 			// Then let it finish and verify the vacated set fully moved.
-			moved, done, err := tr.RelocateRange(bound, ^node.UnitID(0), 1<<30, func(n, _, _ int) bool { lw.licensed += n; return true }, nil)
-			if err != nil || !done {
-				t.Fatalf("final: moved=%d done=%v err=%v", moved, done, err)
+			moved, done, err := tr.RelocateRange(bound, ^node.UnitID(0), 1<<30, func(n, _, _ int) bool { licensed += n; return true }, nil)
+			if err != nil || !done || m.takenUnits > licensed {
+				t.Fatalf("final: moved=%d done=%v taken=%d licensed=%d err=%v", moved, done, m.takenUnits, licensed, err)
 			}
 			after := reachable(t, tr)
 			for id := range after {
@@ -340,13 +316,14 @@ func TestRelocateCircuitSlices(t *testing.T) {
 					maxS = id
 				}
 			}
-			lwS := &licensedWriter{memPager: mS}
-			trS = NewWriter(cfg, lc.leaf, lc.branch, trS.Root(), lwS, nil)
+			mS.takenUnits = 0
+			licensedS := 0
+			trS = NewWriter(cfg, lc.leaf, lc.branch, trS.Root(), mS, nil)
 			wins := []node.UnitRange{{Lo: maxS / 2, Hi: ^node.UnitID(0)}}
 			_, singleVisited, _, doneS, err := trS.RelocateCircuitSlice(wins, 1<<30, 1<<30,
-				nil, func(n, _, _ int) bool { lwS.licensed += n; return true }, nil)
-			if err != nil || !doneS {
-				t.Fatalf("comparator walk: done=%v err=%v", doneS, err)
+				nil, func(n, _, _ int) bool { licensedS += n; return true }, nil)
+			if err != nil || !doneS || mS.takenUnits > licensedS {
+				t.Fatalf("comparator walk: done=%v taken=%d licensed=%d err=%v", doneS, mS.takenUnits, licensedS, err)
 			}
 
 			// The sliced run on a fresh identical fixture.
@@ -360,9 +337,10 @@ func TestRelocateCircuitSlices(t *testing.T) {
 			if maxID != maxS {
 				t.Fatalf("fixtures diverged: maxID %d vs %d", maxID, maxS)
 			}
-			lw := &licensedWriter{memPager: m}
-			tr = NewWriter(cfg, lc.leaf, lc.branch, tr.Root(), lw, nil)
-			grant := func(n, _, _ int) bool { lw.licensed += n; return true }
+			m.takenUnits = 0
+			licensed := 0
+			tr = NewWriter(cfg, lc.leaf, lc.branch, tr.Root(), m, nil)
+			grant := func(n, _, _ int) bool { licensed += n; return true }
 
 			var resume []int
 			sumVisited, nSlices := 0, 0
@@ -407,9 +385,10 @@ func TestRelocateCircuitSlices(t *testing.T) {
 			// the whole-tree re-walk. Small budget, large visit
 			// allowance; every pause must resume until done.
 			tr2, m2, _ := maintShape(t, cfg, lc, 3000)
-			lw2 := &licensedWriter{memPager: m2}
-			tr2 = NewWriter(cfg, lc.leaf, lc.branch, tr2.Root(), lw2, nil)
-			grant2 := func(n, _, _ int) bool { lw2.licensed += n; return true }
+			m2.takenUnits = 0
+			licensed2 := 0
+			tr2 = NewWriter(cfg, lc.leaf, lc.branch, tr2.Root(), m2, nil)
+			grant2 := func(n, _, _ int) bool { licensed2 += n; return true }
 			// A BOUNDED window: this harness places at its frontier
 			// (no pager exclusion), so an open-ended window would let
 			// the walk chase its own placements forever.
@@ -480,9 +459,10 @@ func TestRelocateCircuitSlices(t *testing.T) {
 			// then a corrupted resume — the walk must clamp, re-walk
 			// the subtree, and finish clean.
 			tr3, m3, oracle3 := maintShape(t, cfg, lc, 3000)
-			lw3 := &licensedWriter{memPager: m3}
-			tr3 = NewWriter(cfg, lc.leaf, lc.branch, tr3.Root(), lw3, nil)
-			grant3 := func(n, _, _ int) bool { lw3.licensed += n; return true }
+			m3.takenUnits = 0
+			licensed3 := 0
+			tr3 = NewWriter(cfg, lc.leaf, lc.branch, tr3.Root(), m3, nil)
+			grant3 := func(n, _, _ int) bool { licensed3 += n; return true }
 			_, _, paused, done, err := tr3.RelocateCircuitSlice(wins, 1<<30, 25, nil, grant3, nil)
 			if err != nil || done || paused == nil {
 				t.Fatalf("staled-path setup: done=%v paused=%v err=%v", done, paused, err)
@@ -507,6 +487,9 @@ func TestRelocateCircuitSlices(t *testing.T) {
 				if err != nil || !ok || string(v) != want {
 					t.Fatalf("post-stale: %q = %q,%v,%v want %q", k, v, ok, err, want)
 				}
+			}
+			if m.takenUnits > licensed || m2.takenUnits > licensed2 || m3.takenUnits > licensed3 {
+				t.Fatalf("unlicensed slice allocs: (%d/%d, %d/%d, %d/%d)", m.takenUnits, licensed, m2.takenUnits, licensed2, m3.takenUnits, licensed3)
 			}
 		})
 	}
@@ -986,27 +969,13 @@ func TestReleasePagesScrubsEncryptedJudgedScratch(t *testing.T) {
 	})
 }
 
-type allocHookPager struct {
-	*memPager
-	onAllocExtent func()
-}
-
-func (p *allocHookPager) AllocExtent(length uint64) (node.UnitID, []byte, []byte) {
-	id, hb, body := p.memPager.AllocExtent(length)
-	if p.onAllocExtent != nil {
-		p.onAllocExtent()
-	}
-	return id, hb, body
-}
-
 func TestRelocateAndUpsertSurfaceParkedExtentRetirementFault(t *testing.T) {
 	grant := func(_, _, _ int) bool { return true }
 
 	t.Run("relocate-copyItemRuns-checks-parked-retireExtent", func(t *testing.T) {
 		cfg := node.Config{PageSize: 4096, GroupTarget: 16, Checksums: true}
 		m := newMemPager()
-		hp := &allocHookPager{memPager: m}
-		tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchSegregated{}, 0, hp, nil)
+		tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchSegregated{}, 0, m, nil)
 		val := bytes.Repeat([]byte{'R'}, 9000) // 1 head + 3 followers = 4 units
 		if err := tr.Put([]byte("ext-a"), val); err != nil {
 			t.Fatal(err)
@@ -1027,9 +996,9 @@ func TestRelocateAndUpsertSurfaceParkedExtentRetirementFault(t *testing.T) {
 		// after item 0 has already relocated into rw.remap and judgedExtent has
 		// authenticated item 1: Readable(extHeads[1], 4) turns false when retireExtent
 		// runs, parking ErrCorrupt in tr.tcErr.
-		tr = NewWriter(cfg, node.LeafInterleaved{}, node.BranchSegregated{}, tr.Root(), hp, nil)
+		tr = NewWriter(cfg, node.LeafInterleaved{}, node.BranchSegregated{}, tr.Root(), m, nil)
 		allocs := 0
-		hp.onAllocExtent = func() {
+		m.onAllocExtent = func() {
 			allocs++
 			if allocs == 2 {
 				m.allocEnd[extHeads[1]] = extHeads[1] + 1

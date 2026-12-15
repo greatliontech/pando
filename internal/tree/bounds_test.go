@@ -723,9 +723,8 @@ func TestSetBoundsLeafSkipZeroAllocsAndErrorVerdicts(t *testing.T) {
 				}
 			}
 			mp.commitAll()
-
-			cr := &countingReader{PageReader: mp}
-			rd := NewReader(cfg, lc.leaf, lc.branch, wt.Root(), cr)
+			mp.resetCounts()
+			rd := NewReader(cfg, lc.leaf, lc.branch, wt.Root(), mp)
 
 			// Full unbounded scan touches >= 20 leaves (positive control).
 			fullCur := rd.Cursor()
@@ -733,14 +732,14 @@ func TestSetBoundsLeafSkipZeroAllocsAndErrorVerdicts(t *testing.T) {
 			for ok := fullCur.First(); ok; ok = fullCur.Next() {
 				fullCount++
 			}
-			fullReads := cr.runs
+			fullReads := mp.pageReads()
 			if fullCount != 1200 || fullReads < 20 {
 				t.Fatalf("fullCount=%d fullReads=%d, want 1200 and >= 20", fullCount, fullReads)
 			}
 
 			// Forward & reverse SetPrefix("p15/") scans touch only the root->leaf path + matching leaves,
 			// never sweeping the 24+ trailing/leading leaves!
-			cr.runs = 0
+			mp.resetCounts()
 			cur := rd.Cursor()
 			cur.SetPrefix([]byte("p15/"))
 			n := 0
@@ -750,11 +749,11 @@ func TestSetBoundsLeafSkipZeroAllocsAndErrorVerdicts(t *testing.T) {
 			if n != 30 || cur.Err() != nil {
 				t.Fatalf("SetPrefix forward n=%d err=%v, want 30 nil", n, cur.Err())
 			}
-			if cr.runs > 8 {
-				t.Fatalf("SetPrefix forward read %d pages (full=%d), expected O(depth) <= 8", cr.runs, fullReads)
+			if mp.pageReads() > 8 {
+				t.Fatalf("SetPrefix forward read %d pages (full=%d), expected O(depth) <= 8", mp.pageReads(), fullReads)
 			}
 
-			cr.runs = 0
+			mp.resetCounts()
 			n = 0
 			for ok := cur.Last(); ok; ok = cur.Prev() {
 				n++
@@ -762,26 +761,26 @@ func TestSetBoundsLeafSkipZeroAllocsAndErrorVerdicts(t *testing.T) {
 			if n != 30 || cur.Err() != nil {
 				t.Fatalf("SetPrefix reverse n=%d err=%v, want 30 nil", n, cur.Err())
 			}
-			if cr.runs > 8 {
-				t.Fatalf("SetPrefix reverse read %d pages (full=%d), expected O(depth) <= 8", cr.runs, fullReads)
+			if mp.pageReads() > 8 {
+				t.Fatalf("SetPrefix reverse read %d pages (full=%d), expected O(depth) <= 8", mp.pageReads(), fullReads)
 			}
 
 			// Empty bounds ([nil, "") and [k, k)) short-circuit at the root (<= 1 page read)
 			// without descending to leaves.
 			for _, eb := range [][2][]byte{{nil, {}}, {[]byte("p15/"), []byte("p15/")}} {
-				cr.runs = 0
+				mp.resetCounts()
 				cur.SetBounds(eb[0], eb[1])
 				if cur.First() || cur.Last() || cur.SeekGE([]byte("p15/")) || cur.SeekLT([]byte("p15/")) || cur.Err() != nil {
 					t.Fatalf("empty bounds [%x, %x) positioned or failed: err=%v", eb[0], eb[1], cur.Err())
 				}
 				// Root page was already verified above, or verified once per check (<= 4 root Frame lookups, never leaf descent).
-				// Compare against a fresh countingReader on a fresh Tree handle to verify exact 1-page root check on First().
-				crFresh := &countingReader{PageReader: mp}
-				rdFresh := NewReader(cfg, lc.leaf, lc.branch, wt.Root(), crFresh)
+				// Compare on a fresh Tree handle to verify exact 1-page root check on First().
+				mp.resetCounts()
+				rdFresh := NewReader(cfg, lc.leaf, lc.branch, wt.Root(), mp)
 				cFresh := rdFresh.Cursor()
 				cFresh.SetBounds(eb[0], eb[1])
-				if cFresh.First() || cFresh.Err() != nil || crFresh.runs != 1 {
-					t.Fatalf("empty bounds [%x, %x) First() runs=%d err=%v, want 1 root read and nil", eb[0], eb[1], crFresh.runs, cFresh.Err())
+				if cFresh.First() || cFresh.Err() != nil || mp.pageReads() != 1 {
+					t.Fatalf("empty bounds [%x, %x) First() runs=%d err=%v, want 1 root read and nil", eb[0], eb[1], mp.pageReads(), cFresh.Err())
 				}
 			}
 
@@ -793,12 +792,12 @@ func TestSetBoundsLeafSkipZeroAllocsAndErrorVerdicts(t *testing.T) {
 				{"SeekGE-at-hi", func(c *Cursor) bool { return c.SeekGE([]byte("p20/")) }},
 				{"SeekLT-at-lo", func(c *Cursor) bool { return c.SeekLT([]byte("p15/")) }},
 			} {
-				crFresh := &countingReader{PageReader: mp}
-				rdFresh := NewReader(cfg, lc.leaf, lc.branch, wt.Root(), crFresh)
+				mp.resetCounts()
+				rdFresh := NewReader(cfg, lc.leaf, lc.branch, wt.Root(), mp)
 				cFresh := rdFresh.Cursor()
 				cFresh.SetBounds([]byte("p15/"), []byte("p20/"))
-				if oob.run(cFresh) || cFresh.Err() != nil || crFresh.runs != 1 {
-					t.Fatalf("%s runs=%d err=%v, want 1 root read and nil", oob.name, crFresh.runs, cFresh.Err())
+				if oob.run(cFresh) || cFresh.Err() != nil || mp.pageReads() != 1 {
+					t.Fatalf("%s runs=%d err=%v, want 1 root read and nil", oob.name, mp.pageReads(), cFresh.Err())
 				}
 			}
 

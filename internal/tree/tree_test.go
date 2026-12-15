@@ -3,7 +3,9 @@ package tree
 import (
 	"bytes"
 	"fmt"
+	"maps"
 	"math/rand/v2"
+	"slices"
 	"strings"
 	"testing"
 
@@ -29,7 +31,28 @@ type memPager struct {
 	noWindows  bool // AllocWindowRun refuses: exercises the slab fallback
 	windowRuns int  // AllocWindowRun grants
 
+	savedFrontier      node.UnitID
+	saveDepth          int
+	reuseRPL           bool
+	freeQueue          []node.UnitID
+	retireEvents       []node.UnitID
+	reusedEpoch        map[node.UnitID]uint8
+	reusedUndos        []memReusedUnitState
+	epochOverride      map[node.UnitID]uint8
+	unwritableOverride map[node.UnitID]bool
+
+	batchEpochCalls int
+	frameReads      int
+	runReads        int
+	judgedReads     int
+	takenUnits      int
+	readsByID       map[node.UnitID]int
+	judgedByID      map[node.UnitID]int
+	onAllocExtent   func()
+
 	bench       bool          // benchmark mode: skip 0xAA debug poison, flat retire/allocEnd fast path
+	traceReads  bool          // opt-in untimed read tracing on bench fixtures
+	readTrace   []node.UnitID // Frame IDs recorded when traceReads is armed
 	lastChunk   int           // 1-slot chunkOf lookup cache
 	freeChunks  [][]byte      // chunk buffers recycled across restore()
 	retiredList []node.UnitID // flat retire log in bench mode (mirrors Pager.retired)
@@ -41,6 +64,26 @@ type memCheckpoint struct {
 	next      node.UnitID
 	committed node.UnitID
 	chunks    int
+}
+
+type memReusedUnitState struct {
+	id        node.UnitID
+	hasEnd    bool
+	end       node.UnitID
+	hasFrame  bool
+	frameLen  int
+	wasExempt bool
+}
+
+type memSavepoint struct {
+	depth             int
+	next              node.UnitID
+	chunks            int
+	prevSavedFrontier node.UnitID
+	retireEventsLen   int
+	reusedUndosLen    int
+	freeQueueSnap     []node.UnitID
+	reusedEpochSnap   map[node.UnitID]uint8
 }
 
 const (
@@ -72,14 +115,15 @@ const (
 
 func newMemPager() *memPager {
 	return &memPager{
-		next:      1, // id 0 is never valid
-		committed: 1,
-		retired:   map[node.UnitID]int{},
-		runOK:     map[node.UnitID]bool{},
-		verifyErr: map[node.UnitID]error{},
-		allocEnd:  map[node.UnitID]node.UnitID{},
-		frameLen:  map[node.UnitID]int{},
-		exempt:    map[node.UnitID]struct{}{},
+		next:          1, // id 0 is never valid
+		committed:     1,
+		savedFrontier: 1,
+		retired:       map[node.UnitID]int{},
+		runOK:         map[node.UnitID]bool{},
+		verifyErr:     map[node.UnitID]error{},
+		allocEnd:      map[node.UnitID]node.UnitID{},
+		frameLen:      map[node.UnitID]int{},
+		exempt:        map[node.UnitID]struct{}{},
 	}
 }
 
@@ -224,13 +268,193 @@ func (m *memPager) restore(cp memCheckpoint) {
 	}
 	m.next = cp.next
 	m.committed = cp.committed
+	m.savedFrontier = cp.committed
+	m.saveDepth = 0
 	m.retiredList = m.retiredList[:0]
+	m.retireEvents = m.retireEvents[:0]
+	m.reusedUndos = m.reusedUndos[:0]
+	m.freeQueue = m.freeQueue[:0]
+	if len(m.reusedEpoch) > 0 {
+		clear(m.reusedEpoch)
+	}
 	if len(m.retired) > 0 {
 		clear(m.retired)
 	}
 	if len(m.runOK) > 0 {
 		clear(m.runOK)
 	}
+}
+
+func (m *memPager) pageReads() int {
+	return m.frameReads + m.runReads
+}
+
+func (m *memPager) trackReads() {
+	if m.readsByID == nil {
+		m.readsByID = make(map[node.UnitID]int)
+	}
+	m.resetCounts()
+}
+
+func (m *memPager) trackJudged() {
+	if m.judgedByID == nil {
+		m.judgedByID = make(map[node.UnitID]int)
+	}
+	m.resetCounts()
+}
+
+func (m *memPager) resetCounts() {
+	m.frameReads = 0
+	m.runReads = 0
+	m.judgedReads = 0
+	if len(m.readsByID) > 0 {
+		clear(m.readsByID)
+	}
+	if len(m.judgedByID) > 0 {
+		clear(m.judgedByID)
+	}
+	m.readTrace = m.readTrace[:0]
+}
+
+func (m *memPager) markSiblingUnits(first node.UnitID, n int) {
+	if m.epochOverride == nil {
+		m.epochOverride = make(map[node.UnitID]uint8)
+	}
+	if m.unwritableOverride == nil {
+		m.unwritableOverride = make(map[node.UnitID]bool)
+	}
+	for i := 0; i < n; i++ {
+		u := first + node.UnitID(i)
+		m.epochOverride[u] = 2
+		m.unwritableOverride[u] = true
+	}
+}
+
+func (m *memPager) pushSavepoint() memSavepoint {
+	sp := memSavepoint{
+		depth:             m.saveDepth,
+		next:              m.next,
+		chunks:            len(m.chunks),
+		prevSavedFrontier: m.savedFrontier,
+		retireEventsLen:   len(m.retireEvents),
+		reusedUndosLen:    len(m.reusedUndos),
+		freeQueueSnap:     slices.Clone(m.freeQueue),
+		reusedEpochSnap:   maps.Clone(m.reusedEpoch),
+	}
+	for u := range m.reusedEpoch {
+		m.reusedEpoch[u] = 1
+	}
+	m.savedFrontier = m.next
+	m.saveDepth++
+	return sp
+}
+
+func (m *memPager) rollbackSavepoint(sp memSavepoint) {
+	for i := sp.chunks; i < len(m.chunks); i++ {
+		m.freeChunks = append(m.freeChunks, m.chunks[i].buf)
+		m.chunks[i] = memChunk{}
+	}
+	m.chunks = m.chunks[:sp.chunks]
+	if m.lastChunk >= len(m.chunks) {
+		m.lastChunk = max(0, len(m.chunks)-1)
+	}
+	for u := sp.next; u < m.next; u++ {
+		delete(m.allocEnd, u)
+		delete(m.frameLen, u)
+		delete(m.exempt, u)
+		delete(m.runOK, u)
+	}
+	for i := len(m.reusedUndos) - 1; i >= sp.reusedUndosLen; i-- {
+		undo := m.reusedUndos[i]
+		if undo.hasEnd {
+			m.allocEnd[undo.id] = undo.end
+		} else {
+			delete(m.allocEnd, undo.id)
+		}
+		if undo.hasFrame {
+			m.frameLen[undo.id] = undo.frameLen
+		} else {
+			delete(m.frameLen, undo.id)
+		}
+		if undo.wasExempt {
+			m.exempt[undo.id] = struct{}{}
+		} else {
+			delete(m.exempt, undo.id)
+		}
+		delete(m.runOK, undo.id)
+	}
+	m.reusedUndos = m.reusedUndos[:sp.reusedUndosLen]
+	for i := len(m.retireEvents) - 1; i >= sp.retireEventsLen; i-- {
+		u := m.retireEvents[i]
+		if c := m.retired[u]; c <= 1 {
+			delete(m.retired, u)
+		} else {
+			m.retired[u] = c - 1
+		}
+	}
+	m.retireEvents = m.retireEvents[:sp.retireEventsLen]
+	m.freeQueue = slices.Clone(sp.freeQueueSnap)
+	if sp.reusedEpochSnap == nil {
+		clear(m.reusedEpoch)
+	} else {
+		m.reusedEpoch = maps.Clone(sp.reusedEpochSnap)
+	}
+	m.next = sp.next
+	m.savedFrontier = sp.prevSavedFrontier
+	m.saveDepth = sp.depth
+}
+
+func (m *memPager) clone() *memPager {
+	chunks := make([]memChunk, len(m.chunks))
+	for i, c := range m.chunks {
+		chunks[i] = memChunk{first: c.first, buf: bytes.Clone(c.buf)}
+	}
+	cp := &memPager{
+		chunks:             chunks,
+		next:               m.next,
+		committed:          m.committed,
+		savedFrontier:      m.savedFrontier,
+		saveDepth:          m.saveDepth,
+		reuseRPL:           m.reuseRPL,
+		noWindows:          m.noWindows,
+		windowRuns:         m.windowRuns,
+		bench:              m.bench,
+		retired:            maps.Clone(m.retired),
+		runOK:              maps.Clone(m.runOK),
+		verifyErr:          maps.Clone(m.verifyErr),
+		judgeErr:           maps.Clone(m.judgeErr),
+		allocEnd:           maps.Clone(m.allocEnd),
+		frameLen:           maps.Clone(m.frameLen),
+		exempt:             maps.Clone(m.exempt),
+		freeQueue:          slices.Clone(m.freeQueue),
+		retireEvents:       slices.Clone(m.retireEvents),
+		reusedEpoch:        maps.Clone(m.reusedEpoch),
+		reusedUndos:        slices.Clone(m.reusedUndos),
+		epochOverride:      maps.Clone(m.epochOverride),
+		unwritableOverride: maps.Clone(m.unwritableOverride),
+		retiredList:        slices.Clone(m.retiredList),
+		allocEnds:          slices.Clone(m.allocEnds),
+		frameLens:          slices.Clone(m.frameLens),
+	}
+	if cp.retired == nil {
+		cp.retired = map[node.UnitID]int{}
+	}
+	if cp.runOK == nil {
+		cp.runOK = map[node.UnitID]bool{}
+	}
+	if cp.verifyErr == nil {
+		cp.verifyErr = map[node.UnitID]error{}
+	}
+	if cp.allocEnd == nil {
+		cp.allocEnd = map[node.UnitID]node.UnitID{}
+	}
+	if cp.frameLen == nil {
+		cp.frameLen = map[node.UnitID]int{}
+	}
+	if cp.exempt == nil {
+		cp.exempt = map[node.UnitID]struct{}{}
+	}
+	return cp
 }
 
 // chunkOf returns the chunk holding id, nil when none does.
@@ -317,19 +541,16 @@ func (m *memPager) Readable(first node.UnitID, n int) bool {
 		}
 		return false
 	}
-	return m.Run(first, n) != nil
+	return m.rawRun(first, n) != nil
 }
 
 func (m *memPager) benchUnit1OK(id node.UnitID) bool {
-	return m.bench && id > 0 && id < m.next &&
+	return m.bench && !m.traceReads && id > 0 && id < m.next &&
 		uint64(id) < uint64(len(m.frameLens)) && m.frameLens[id] == 1 &&
 		(uint64(id) >= uint64(len(m.allocEnds)) || m.allocEnds[id] == 0 || m.allocEnds[id] > id)
 }
 
-func (m *memPager) Run(first node.UnitID, n int) []byte {
-	if n == 1 && m.benchUnit1OK(first) {
-		return m.slice(first, 1)
-	}
+func (m *memPager) rawRun(first node.UnitID, n int) []byte {
 	if n <= 0 || first == 0 || first >= m.next || uint64(n) > uint64(m.next-first) {
 		return nil
 	}
@@ -346,16 +567,38 @@ func (m *memPager) Run(first node.UnitID, n int) []byte {
 	return m.slice(first, n)
 }
 
+func (m *memPager) Run(first node.UnitID, n int) []byte {
+	if n == 1 && m.benchUnit1OK(first) {
+		return m.slice(first, 1)
+	}
+	if !m.bench || m.traceReads {
+		m.runReads++
+		if m.readsByID != nil {
+			m.readsByID[first]++
+		}
+	}
+	return m.rawRun(first, n)
+}
+
 func (m *memPager) Frame(first node.UnitID, n int) ([]byte, error) {
 	if n == 1 && len(m.verifyErr) == 0 && m.benchUnit1OK(first) {
 		if b := m.slice(first, 1); b != nil {
 			return b, nil
 		}
 	}
+	if !m.bench || m.traceReads {
+		m.frameReads++
+		if m.readsByID != nil {
+			m.readsByID[first]++
+		}
+		if m.traceReads {
+			m.readTrace = append(m.readTrace, first)
+		}
+	}
 	if err := m.Verify(first, n); err != nil {
 		return nil, err
 	}
-	b := m.Run(first, n)
+	b := m.rawRun(first, n)
 	if b == nil {
 		return nil, fmt.Errorf("unreadable frame %d+%d", first, n)
 	}
@@ -363,7 +606,13 @@ func (m *memPager) Frame(first node.UnitID, n int) ([]byte, error) {
 }
 
 func (m *memPager) ReadJudged(dst []byte, first node.UnitID, n int) ([]byte, error) {
-	b := m.Run(first, n)
+	if !m.bench {
+		m.judgedReads++
+		if m.judgedByID != nil {
+			m.judgedByID[first]++
+		}
+	}
+	b := m.rawRun(first, n)
 	if b == nil {
 		return nil, fmt.Errorf("unreadable frame %d+%d", first, n)
 	}
@@ -439,12 +688,99 @@ func (m *memPager) Verify(first node.UnitID, n int) error {
 	return m.verifyErr[first]
 }
 
+func (m *memPager) naturalUnitEpoch(u node.UnitID) uint8 {
+	if u == 0 {
+		return 0
+	}
+	if u < m.committed {
+		return m.reusedEpoch[u]
+	}
+	if u >= m.next {
+		return 0
+	}
+	if m.saveDepth > 0 && u < m.savedFrontier {
+		return 1
+	}
+	return 2
+}
+
+func (m *memPager) unitEpoch(u node.UnitID) uint8 {
+	if ep, ok := m.epochOverride[u]; ok {
+		return ep
+	}
+	return m.naturalUnitEpoch(u)
+}
+
+func (m *memPager) unwritableOverlaps(first node.UnitID, n int) bool {
+	if n <= 0 || len(m.unwritableOverride) == 0 {
+		return false
+	}
+	rem := clampUnitSetRem(first, n)
+	last := first + node.UnitID(rem-1)
+	if rem <= uint64(len(m.unwritableOverride)) {
+		for i := uint64(0); i < rem; i++ {
+			if m.unwritableOverride[first+node.UnitID(i)] {
+				return true
+			}
+		}
+		return false
+	}
+	for id, bad := range m.unwritableOverride {
+		if bad && id >= first && id <= last {
+			return true
+		}
+	}
+	return false
+}
+
 func (m *memPager) Writable(id node.UnitID, n int) []byte {
 	if n == 1 && id >= m.committed && m.benchUnit1OK(id) {
 		return m.slice(id, 1)
 	}
-	if n <= 0 || id < m.committed || id >= m.next || uint64(n) > uint64(m.next-id) {
+	if n <= 0 || id == 0 || id >= m.next || uint64(n) > uint64(m.next-id) {
 		return nil
+	}
+	if m.bench {
+		if id < m.committed {
+			return nil
+		}
+	} else {
+		if m.unwritableOverlaps(id, n) {
+			return nil
+		}
+		ep2Lo := max(node.UnitID(1), m.committed)
+		if m.saveDepth > 0 {
+			ep2Lo = max(ep2Lo, m.savedFrontier)
+		}
+		end := id + node.UnitID(n)
+		if id < ep2Lo {
+			belowEnd := min(end, ep2Lo)
+			if uint64(belowEnd-id) > uint64(len(m.reusedEpoch)+len(m.epochOverride)) {
+				return nil
+			}
+			for u := id; u < belowEnd; u++ {
+				if m.unitEpoch(u) != 2 {
+					return nil
+				}
+			}
+		}
+		if end > ep2Lo && len(m.epochOverride) > 0 {
+			aboveLo := max(id, ep2Lo)
+			aboveRem := uint64(end - aboveLo)
+			if aboveRem <= uint64(len(m.epochOverride)) {
+				for u := aboveLo; u < end; u++ {
+					if ep, ok := m.epochOverride[u]; ok && ep != 2 {
+						return nil
+					}
+				}
+			} else {
+				for u, ep := range m.epochOverride {
+					if u >= aboveLo && u < end && ep != 2 {
+						return nil
+					}
+				}
+			}
+		}
 	}
 	if fl, ok := m.frameLenOf(id); ok {
 		if fl != n {
@@ -463,27 +799,154 @@ func (m *memPager) MaxAllocEpoch(first node.UnitID, n int) uint8 {
 	if n <= 0 {
 		return 0
 	}
-	lo := max(node.UnitID(1), m.committed)
-	if lo >= m.next {
+	if m.bench {
+		lo := max(node.UnitID(1), m.committed)
+		if lo >= m.next {
+			return 0
+		}
+		rem := clampUnitSetRem(first, n)
+		if first < m.next && first+node.UnitID(rem-1) >= lo {
+			return 2
+		}
 		return 0
 	}
 	rem := clampUnitSetRem(first, n)
 	last := first + node.UnitID(rem-1)
-	if first < m.next && last >= lo {
-		return 2
+	ep1Lo := max(node.UnitID(1), m.committed)
+	ep2Lo := ep1Lo
+	if m.saveDepth > 0 {
+		ep2Lo = max(ep2Lo, m.savedFrontier)
 	}
-	return 0
+	if len(m.epochOverride) == 0 {
+		if ep2Lo < m.next && first < m.next && last >= ep2Lo {
+			return 2
+		}
+		var maxEp uint8
+		if m.saveDepth > 0 && ep1Lo < m.savedFrontier && first < m.savedFrontier && last >= ep1Lo {
+			maxEp = 1
+		}
+		if len(m.reusedEpoch) > 0 {
+			if rem <= uint64(len(m.reusedEpoch)) {
+				for i := uint64(0); i < rem; i++ {
+					if ep := m.reusedEpoch[first+node.UnitID(i)]; ep > maxEp {
+						maxEp = ep
+						if maxEp >= 2 {
+							return 2
+						}
+					}
+				}
+			} else {
+				for id, ep := range m.reusedEpoch {
+					if id >= first && id <= last && ep > maxEp {
+						maxEp = ep
+						if maxEp >= 2 {
+							return 2
+						}
+					}
+				}
+			}
+		}
+		return maxEp
+	}
+	if rem <= uint64(len(m.epochOverride)+len(m.reusedEpoch)+2) {
+		var maxEp uint8
+		for i := uint64(0); i < rem; i++ {
+			if ep := m.unitEpoch(first + node.UnitID(i)); ep > maxEp {
+				maxEp = ep
+			}
+		}
+		return maxEp
+	}
+	var maxEp uint8
+	for id, ep := range m.epochOverride {
+		if id >= first && id <= last && ep > maxEp {
+			maxEp = ep
+		}
+	}
+	for id, ep := range m.reusedEpoch {
+		if id >= first && id <= last && ep > maxEp {
+			if _, overridden := m.epochOverride[id]; !overridden {
+				maxEp = ep
+			}
+		}
+	}
+	if maxEp < 2 && ep2Lo < m.next && first < m.next && last >= ep2Lo {
+		lo := max(first, ep2Lo)
+		hiExcl := m.next
+		if last < m.next-1 {
+			hiExcl = last + 1
+		}
+		if uint64(hiExcl-lo) > uint64(len(m.epochOverride)) {
+			maxEp = 2
+		} else {
+			for u := lo; u < hiExcl; u++ {
+				if _, overridden := m.epochOverride[u]; !overridden {
+					maxEp = 2
+					break
+				}
+			}
+		}
+	}
+	if maxEp < 1 && m.saveDepth > 0 && ep1Lo < m.savedFrontier && first < m.savedFrontier && last >= ep1Lo {
+		lo := max(first, ep1Lo)
+		hiExcl := m.savedFrontier
+		if last < m.savedFrontier-1 {
+			hiExcl = last + 1
+		}
+		if uint64(hiExcl-lo) > uint64(len(m.epochOverride)) {
+			maxEp = 1
+		} else {
+			for u := lo; u < hiExcl; u++ {
+				if _, overridden := m.epochOverride[u]; !overridden {
+					maxEp = 1
+					break
+				}
+			}
+		}
+	}
+	return maxEp
+}
+
+func (m *memPager) FirstAllocEpochAbove(ids []node.UnitID, n int, maxEpoch uint8) (node.UnitID, bool) {
+	if !m.bench {
+		m.batchEpochCalls++
+	}
+	if m.bench {
+		if maxEpoch >= 2 || n <= 0 {
+			return 0, false
+		}
+		lo := max(node.UnitID(1), m.committed)
+		if lo >= m.next {
+			return 0, false
+		}
+		for _, id := range ids {
+			rem := clampUnitSetRem(id, n)
+			if id < m.next && id+node.UnitID(rem-1) >= lo {
+				return id, true
+			}
+		}
+		return 0, false
+	}
+	for _, id := range ids {
+		if m.MaxAllocEpoch(id, n) > maxEpoch {
+			return id, true
+		}
+	}
+	return 0, false
 }
 
 func (m *memPager) Shadow(id node.UnitID, n int) (node.UnitID, []byte, error) {
-	src := m.Run(id, n)
+	if !m.bench {
+		m.takenUnits += n
+	}
+	src := m.rawRun(id, n)
 	if src == nil {
 		return 0, nil, fmt.Errorf("shadow of unreadable frame %d", id)
 	}
 	if err := m.judgeErr[id]; err != nil {
 		return 0, nil, err
 	}
-	nid, buf := m.AllocFrames(1, n)
+	nid, buf := m.allocFrames(1, n)
 	copy(buf, src)
 	return nid, buf, nil
 }
@@ -513,23 +976,91 @@ func (m *memPager) registerFrames(id node.UnitID, frames, frameUnits int) {
 	}
 }
 
-func (m *memPager) AllocFrames(frames, frameUnits int) (node.UnitID, []byte) {
+func (m *memPager) allocFrames(frames, frameUnits int) (node.UnitID, []byte) {
 	id, buf := m.AllocRun(frames * frameUnits)
 	m.registerFrames(id, frames, frameUnits)
 	return id, buf
+}
+
+func (m *memPager) AllocFrames(frames, frameUnits int) (node.UnitID, []byte) {
+	if !m.bench {
+		m.takenUnits += frames * frameUnits
+	}
+	return m.allocFrames(frames, frameUnits)
 }
 
 func (m *memPager) AllocWindowFrames(frames, frameUnits int) (node.UnitID, []byte, bool) {
 	if m.noWindows {
 		return 0, nil, false
 	}
-	id, buf := m.AllocRun(frames * frameUnits)
-	m.registerFrames(id, frames, frameUnits)
+	if !m.bench {
+		m.takenUnits += frames * frameUnits
+	}
+	id, buf := m.allocFrames(frames, frameUnits)
 	m.windowRuns++
 	return id, buf, true
 }
 
+func (m *memPager) popFreeRun(n int) (node.UnitID, []byte, bool) {
+	if n <= 0 || len(m.freeQueue) < n {
+		return 0, nil, false
+	}
+	for i := 0; i+n <= len(m.freeQueue); i++ {
+		id := m.freeQueue[i]
+		contiguous := true
+		for k := 1; k < n; k++ {
+			if m.freeQueue[i+k] != id+node.UnitID(k) {
+				contiguous = false
+				break
+			}
+		}
+		if !contiguous {
+			continue
+		}
+		buf := m.slice(id, n)
+		if buf == nil {
+			continue
+		}
+		m.freeQueue = slices.Delete(m.freeQueue, i, i+n)
+		if m.reusedEpoch == nil {
+			m.reusedEpoch = make(map[node.UnitID]uint8)
+		}
+		end := id + node.UnitID(n)
+		for k := 0; k < n; k++ {
+			u := id + node.UnitID(k)
+			if m.saveDepth > 0 {
+				oldEnd, hasEnd := m.allocEnd[u]
+				oldFL, hasFL := m.frameLen[u]
+				_, wasEx := m.exempt[u]
+				m.reusedUndos = append(m.reusedUndos, memReusedUnitState{
+					id:        u,
+					hasEnd:    hasEnd,
+					end:       oldEnd,
+					hasFrame:  hasFL,
+					frameLen:  oldFL,
+					wasExempt: wasEx,
+				})
+			}
+			m.allocEnd[u] = end
+			delete(m.frameLen, u)
+			delete(m.exempt, u)
+			delete(m.runOK, u)
+			m.reusedEpoch[u] = 2
+		}
+		for j := range buf {
+			buf[j] = 0xAA
+		}
+		return id, buf, true
+	}
+	return 0, nil, false
+}
+
 func (m *memPager) AllocRun(n int) (node.UnitID, []byte) {
+	if !m.bench && m.reuseRPL {
+		if id, buf, ok := m.popFreeRun(n); ok {
+			return id, buf
+		}
+	}
 	// Place the run in the last chunk if it fits, else open a chunk at
 	// the current frontier sized to hold it.
 	var c *memChunk
@@ -602,6 +1133,9 @@ func (m *memPager) AllocRun(n int) (node.UnitID, []byte) {
 // one shared formula would make a mutation of that formula
 // self-consistent and invisible.
 func (m *memPager) AllocExtent(contentLen uint64) (node.UnitID, []byte, []byte) {
+	if !m.bench {
+		m.takenUnits += node.ExtentRunUnits(contentLen)
+	}
 	pages := 1 + int((contentLen+memUnitSize-1)/memUnitSize)
 	id, buf := m.AllocRun(pages)
 	m.setFrameLen(id, 1)
@@ -620,6 +1154,9 @@ func (m *memPager) AllocExtent(contentLen uint64) (node.UnitID, []byte, []byte) 
 			m.exempt[id+node.UnitID(i)] = struct{}{}
 		}
 	}
+	if !m.bench && m.onAllocExtent != nil {
+		m.onAllocExtent()
+	}
 	return id, buf[:memUnitSize], buf[memUnitSize:]
 }
 
@@ -630,6 +1167,9 @@ func (m *memPager) Retire(ids ...node.UnitID) {
 	}
 	for _, id := range ids {
 		m.retired[id]++
+		if m.reuseRPL || m.saveDepth > 0 {
+			m.retireEvents = append(m.retireEvents, id)
+		}
 	}
 }
 
@@ -641,13 +1181,39 @@ func (m *memPager) RetireRun(first node.UnitID, n int) {
 		return
 	}
 	for i := 0; i < n; i++ {
-		m.retired[first+node.UnitID(i)]++
+		u := first + node.UnitID(i)
+		m.retired[u]++
+		if m.reuseRPL || m.saveDepth > 0 {
+			m.retireEvents = append(m.retireEvents, u)
+		}
 	}
 }
 
 // commitAll simulates a commit boundary: everything allocated becomes
 // committed state, so the next transaction shadows instead of mutating.
-func (m *memPager) commitAll() { m.committed = m.next }
+func (m *memPager) commitAll() {
+	m.committed = m.next
+	m.savedFrontier = m.next
+	m.saveDepth = 0
+	if !m.bench {
+		if len(m.reusedEpoch) > 0 {
+			clear(m.reusedEpoch)
+		}
+		m.reusedUndos = m.reusedUndos[:0]
+		if m.reuseRPL {
+			for u, c := range m.retired {
+				if c > 1 {
+					panic(fmt.Sprintf("memPager.commitAll: unit %d retired %d times in batch", u, c))
+				}
+			}
+			m.freeQueue = append(m.freeQueue, m.retireEvents...)
+			if len(m.retired) > 0 {
+				clear(m.retired)
+			}
+		}
+		m.retireEvents = m.retireEvents[:0]
+	}
+}
 
 type layoutCase struct {
 	name   string

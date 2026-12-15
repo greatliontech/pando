@@ -543,8 +543,8 @@ type layoutTable struct {
 }
 
 // layoutRows returns the table by value so no package-level mutable
-// slice exists. layouts_test.go pins exact parity with node.LeafTypes()
-// and node.BranchTypes().
+// slice exists. TestLayoutTableMatchesNodeTypes in catalog_test.go pins
+// exact parity with node.LeafTypes() and node.BranchTypes().
 func layoutRows() layoutTable {
 	return layoutTable{
 		leaf: [2]leafRow{

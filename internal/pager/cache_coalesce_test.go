@@ -49,7 +49,7 @@ func TestPlainCacheCollisionChainCompactionAndCrossKindInvalidation(t *testing.T
 	payloads := make([][]byte, 4)
 	for i, id := range cols {
 		payloads[i] = bytes.Repeat([]byte{byte(0x21 + i)}, UnitSize)
-		got := c.put(nil, 0, id, 1, false, slicesClone(payloads[i]))
+		got := c.put(nil, 0, id, 1, false, bytes.Clone(payloads[i]))
 		if !bytes.Equal(got, payloads[i]) {
 			t.Fatalf("put(%d) mismatch", id)
 		}
@@ -307,12 +307,6 @@ func TestPlainCacheCollisionChainCompactionAndCrossKindInvalidation(t *testing.T
 	if err != nil || shGotBody[0] != 0xEE || shGotBody[len(shGotBody)-1] != 0xEE {
 		t.Fatalf("ExtentBody after Shard.Fold reuse = (%v, %v)", shGotBody[:4], err)
 	}
-}
-
-func slicesClone(b []byte) []byte {
-	out := make([]byte, len(b))
-	copy(out, b)
-	return out
 }
 
 type pwriteCall struct {
@@ -1311,7 +1305,7 @@ func TestPagerDirtyBloomLazySavepointAndExtentHitPaths(t *testing.T) {
 	})
 
 	t.Run("lazy-savepoint-reused-epoch-transitions-and-unordered-writeback", func(t *testing.T) {
-		rec := &pwriteOrderVFS{memVFS: newMemVFS()}
+		rec := &recordingVFS{memVFS: newMemVFS()}
 		p, err := Create("", Options{MaxSize: 16 << 20, Checksums: true, Windows: WindowsOff, VFS: rec})
 		if err != nil {
 			t.Fatal(err)
@@ -1421,19 +1415,14 @@ func TestPagerDirtyBloomLazySavepointAndExtentHitPaths(t *testing.T) {
 		// Fold shHigh FIRST, then shLow so p.batchAllocs is [highID, lowID] (out of order!).
 		p.Fold(shHigh)
 		p.Fold(shLow)
-		rec.offs = rec.offs[:0]
+		rec.resetRecording(0)
 		if err := p.Commit(lowID); err != nil {
 			t.Fatal(err)
 		}
 		// Data pwrites (before meta slot at offset 0 or 4096) must be strictly ascending!
-		var dataOffs []int64
-		for _, off := range rec.offs {
-			if off >= metaBytes {
-				dataOffs = append(dataOffs, off)
-			}
-		}
-		if len(dataOffs) < 2 || dataOffs[0] != int64(lowID)*UnitSize || dataOffs[1] != int64(highID)*UnitSize {
-			t.Fatalf("unordered batchAllocs data pwrite offsets = %v, want [%d, %d, ...]", dataOffs, int64(lowID)*UnitSize, int64(highID)*UnitSize)
+		calls := rec.snapshotPwrites()
+		if len(calls) < 2 || calls[0].off != int64(lowID)*UnitSize || calls[1].off != int64(highID)*UnitSize {
+			t.Fatalf("unordered batchAllocs data pwrite offsets = %v, want [%d, %d, ...]", calls, int64(lowID)*UnitSize, int64(highID)*UnitSize)
 		}
 
 		// Fold with active outer Pager savepoint (p.savedAllocLen > 0): pre-savepoint allocation freezes at epoch 1,
@@ -1532,7 +1521,7 @@ func TestPagerDirtyBloomLazySavepointAndExtentHitPaths(t *testing.T) {
 					t.Fatalf("zero-length ExtentBody = (len=%d, err=%v)", len(z), err)
 				}
 				// Tampered header bytes must NOT take the warm hit fast path without catching the mismatch!
-				badHB := slicesClone(headFrame)
+				badHB := bytes.Clone(headFrame)
 				if tc.encrypted {
 					badHB[node.ExtentBodyAuthOff] ^= 0x01
 					if _, err := sn.ExtentBody(head, badHB, extLen); !errors.Is(err, node.ErrExtentRunDigest) {
@@ -1609,16 +1598,6 @@ func TestPagerDirtyBloomLazySavepointAndExtentHitPaths(t *testing.T) {
 			_ = p.Close()
 		}
 	})
-}
-
-type pwriteOrderVFS struct {
-	*memVFS
-	offs []int64
-}
-
-func (v *pwriteOrderVFS) Pwrite(b []byte, off int64) error {
-	v.offs = append(v.offs, off)
-	return v.memVFS.Pwrite(b, off)
 }
 
 func TestFirstAllocEpochAbovePagerAndShard(t *testing.T) {

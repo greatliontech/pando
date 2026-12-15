@@ -23,17 +23,6 @@ import (
 	"github.com/greatliontech/pando/internal/tree"
 )
 
-func openTemp(t *testing.T, opt Options) (*DB, string) {
-	t.Helper()
-	path := filepath.Join(t.TempDir(), "db.pando")
-	db, err := Create(path, opt, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = db.Close() })
-	return db, path
-}
-
 // TestReopenDurability: a multi-tree commit survives close and reopen —
 // the batch's trees publish under one root swap and recovery finds all
 // of them.
@@ -1906,55 +1895,6 @@ func TestScopedFailureRetiresShardPages(t *testing.T) {
 	if got := db.Stats().RetiredUnits - before; got < 100 {
 		t.Fatalf("failed scoped closure retired %d pages, want >= 100 (rolled-back shard allocations must retire, not leak)", got)
 	}
-}
-
-// runCoBatched queues fns behind a stalled committer one at a time,
-// waiting until each enters db.writeq before starting the next so all
-// fns land in a single batch in exact arrival order.
-func runCoBatched(t *testing.T, db *DB, fns []func() error) {
-	t.Helper()
-	if len(fns) > cap(db.writeq) {
-		t.Fatalf("runCoBatched: %d closures exceeds writeq capacity %d", len(fns), cap(db.writeq))
-	}
-	batches := db.Stats().Batches
-	release, stalled := stallCommitter(db)
-	defer func() {
-		release()
-		<-stalled
-	}()
-	var wg sync.WaitGroup
-	wg.Add(len(fns))
-	for i, fn := range fns {
-		go func(fn func() error) {
-			defer wg.Done()
-			if err := fn(); err != nil {
-				t.Error(err)
-			}
-		}(fn)
-		deadline := time.Now().Add(5 * time.Second)
-		for len(db.writeq) < i+1 {
-			if time.Now().After(deadline) {
-				t.Fatalf("runCoBatched: timed out waiting for closure %d/%d to enter writeq (len=%d)", i+1, len(fns), len(db.writeq))
-			}
-			runtime.Gosched()
-		}
-	}
-	release()
-	<-stalled
-	wg.Wait()
-	if got := db.Stats().Batches - batches; got != 2 {
-		t.Fatalf("runCoBatched: expected 2 batches (1 stall + 1 co-batched), got %d", got)
-	}
-}
-
-// runCoScoped queues the given scoped updates so they land in one
-// batch in exact arrival order via runCoBatched, returning true when
-// the batch partitioned into parallel worker groups.
-func runCoScoped(t *testing.T, db *DB, fns []func() error) bool {
-	t.Helper()
-	pb := db.Stats().ParallelBatches
-	runCoBatched(t, db, fns)
-	return db.Stats().ParallelBatches > pb
 }
 
 // TestScopedFailedDropRollsBack: a scoped closure that drops a tree

@@ -391,6 +391,18 @@ func TestPropBranchRoutingAndBufferedAlgebra(t *testing.T) {
 		if testing.Short() && ps == 65536 && rapid.IntRange(0, 3).Draw(t, "thinBranch64k") != 0 {
 			ps = 4096
 		}
+		manySeps := rapid.IntRange(0, 3).Draw(t, "sepScale") == 0
+		manyMsgs := rapid.IntRange(0, 2).Draw(t, "msgScale") == 0
+		spillDepth := rapid.IntRange(0, 2).Draw(t, "spillDepth")
+		reserve := uint16(ps * rapid.IntRange(0, 19).Draw(t, "reserveCode") / 20)
+		if manySeps {
+			reserve = max(uint16(1024), uint16(ps*rapid.IntRange(0, 4).Draw(t, "reserveLargeSep")/20))
+			if spillDepth >= 2 {
+				reserve = max(reserve, uint16(ps/2+64))
+			}
+		} else if manyMsgs {
+			reserve = max(reserve, uint16(min(ps/2+64, 2400)))
+		}
 		cfg := &Config{
 			PageSize:      ps,
 			GroupTarget:   4,
@@ -399,8 +411,8 @@ func TestPropBranchRoutingAndBufferedAlgebra(t *testing.T) {
 			Checksums:     !enc && rapid.Bool().Draw(t, "checksums"),
 			Encrypted:     enc,
 			BufferFence:   rapid.Bool().Draw(t, "fence"),
-			SpillDepth:    rapid.IntRange(0, 2).Draw(t, "spillDepth"),
-			BufferReserve: uint16(ps * rapid.IntRange(0, 19).Draw(t, "reserveCode") / 20),
+			SpillDepth:    spillDepth,
+			BufferReserve: reserve,
 		}
 		inlineT := cfg.inlineT()
 		extents := map[UnitID][]byte{}
@@ -410,10 +422,31 @@ func TestPropBranchRoutingAndBufferedAlgebra(t *testing.T) {
 		})
 
 		nKeys := rapid.IntRange(2, 20).Draw(t, "nKeys")
+		if manySeps {
+			if ps >= 8192 {
+				nKeys = rapid.IntRange(112, 145).Draw(t, "nKeysLargePage")
+			} else {
+				nKeys = rapid.IntRange(68, 120).Draw(t, "nKeysLarge")
+			}
+		}
 		seen := map[string]bool{}
 		var fullKeys [][]byte
 		for i := 0; i < nKeys; i++ {
-			k := genEdgeKey(t, cfg, fmt.Sprintf("sep%d", i))
+			var k []byte
+			if manySeps && i%19 != 0 {
+				k = fmt.Appendf(nil, "k%04d/%02x", i, rapid.Byte().Draw(t, fmt.Sprintf("sb%d", i)))
+				if ps >= 8192 {
+					// Size inline separator keys to min(inlineT, 48) bytes so >= 110
+					// post-InsertSep cells exceed UnitSize (4096 B) and non-vacuously
+					// exercise validatePlainCellsLarge64 + multi-word markPlainSpan64.
+					target := min(inlineT, 48)
+					if len(k) < target {
+						k = append(k, bytes.Repeat([]byte{byte('a' + i%23)}, target-len(k))...)
+					}
+				}
+			} else {
+				k = genEdgeKey(t, cfg, fmt.Sprintf("sep%d", i))
+			}
 			if len(k) == 0 {
 				k = []byte{byte(i + 1)}
 			}
@@ -478,6 +511,52 @@ func TestPropBranchRoutingAndBufferedAlgebra(t *testing.T) {
 			if err := br.Validate(cfg, page); err != nil {
 				t.Fatalf("%T Validate: %v", br, err)
 			}
+			fittedFull := fullKeys[:built]
+			fittedSeps := seps[:built]
+			wantMarked := false
+			for _, s := range fittedSeps {
+				if s.KeyExt != nil {
+					wantMarked = true
+					break
+				}
+			}
+			// Splice an interior inline separator via InsertSep so out-of-order
+			// cell layouts (validatePlainCellsTail64 and validatePlainCellsLarge64)
+			// and segregated/buffered InsertSep paths are exercised before Validate
+			// and all downstream reader/fence/routing checks.
+			if built >= 3 && (manySeps || rapid.Bool().Draw(t, "spliceSep")) {
+				holdIdx := -1
+				for idx := 1; idx < built-1; idx++ {
+					if fittedSeps[idx].KeyExt == nil {
+						holdIdx = idx
+						break
+					}
+				}
+				if holdIdx >= 0 {
+					withoutHold := make([]Sep, 0, built-1)
+					withoutHold = append(withoutHold, fittedSeps[:holdIdx]...)
+					withoutHold = append(withoutHold, fittedSeps[holdIdx+1:]...)
+					splicedPage := make([]byte, cfg.PageSize)
+					if got := br.Build(cfg, splicedPage, withoutHold, p0); got != built-1 {
+						t.Fatalf("%T Build(withoutHold)=%d, want %d", br, got, built-1)
+					}
+					insOK, insErr := br.InsertSep(cfg, splicedPage, fittedSeps[holdIdx], tc)
+					if insErr != nil {
+						t.Fatalf("%T InsertSep err: %v", br, insErr)
+					}
+					_, isPlain := br.(BranchPlain)
+					wantInsOK := isPlain || !wantMarked
+					if insOK != wantInsOK {
+						t.Fatalf("%T InsertSep ok=%v, want %v (wantMarked=%v)", br, insOK, wantInsOK, wantMarked)
+					}
+					if insOK {
+						page = splicedPage
+						if err := br.Validate(cfg, page); err != nil {
+							t.Fatalf("%T post-InsertSep Validate: %v", br, err)
+						}
+					}
+				}
+			}
 			if got0, err := br.ChildAt(cfg, page, 0); err != nil || got0 != p0 {
 				t.Fatalf("%T ChildAt(0)=(%d,%v), want (%d,nil)", br, got0, err, p0)
 			}
@@ -494,8 +573,106 @@ func TestPropBranchRoutingAndBufferedAlgebra(t *testing.T) {
 					t.Fatalf("%T ChildAt(%d)=%v, want ErrStructure", br, badCI, err)
 				}
 			}
-			fittedFull := fullKeys[:built]
-			fittedSeps := seps[:built]
+
+			// Exact reference-oracle check for AppendChildren and AppendBranchChildren.
+			wantKids := make([]UnitID, 1+built)
+			wantKids[0] = p0
+			for i := 0; i < built; i++ {
+				wantKids[i+1] = fittedSeps[i].Ptr
+			}
+			gotKids, err := br.AppendChildren(cfg, page, []UnitID{777})
+			if err != nil || len(gotKids) != 1+len(wantKids) || gotKids[0] != 777 || !slices.Equal(gotKids[1:], wantKids) {
+				t.Fatalf("%T AppendChildren=(%v, %v), want [777 %v]", br, gotKids, err, wantKids)
+			}
+			gotBKids, hasMarked, err := AppendBranchChildren(cfg, page, []UnitID{888})
+			if err != nil || hasMarked != wantMarked || len(gotBKids) != 1+len(wantKids) || gotBKids[0] != 888 || !slices.Equal(gotBKids[1:], wantKids) {
+				t.Fatalf("%T AppendBranchChildren=(%v, %v, %v), want ([888 %v], %v, nil)", br, gotBKids, hasMarked, err, wantKids, wantMarked)
+			}
+
+			// Exact reference-oracle check for VerifyQuiescent and Step*ChildFence on quiescent branch.
+			if bb, ok := br.(BranchBuffered); ok {
+				if err := bb.VerifyQuiescent(cfg, page, false); err != nil {
+					t.Fatalf("quiescent VerifyQuiescent(false): %v", err)
+				}
+				if err := bb.VerifyQuiescent(cfg, page, true); err != nil {
+					t.Fatalf("quiescent VerifyQuiescent(true): %v", err)
+				}
+			}
+			stepFn := StepPlainChildFence
+			switch br.(type) {
+			case BranchSegregated:
+				stepFn = StepSegregatedChildFence
+			case BranchBuffered:
+				stepFn = StepBufferedChildFence
+			}
+			for _, badCI := range []int{-1, built + 1} {
+				if _, _, _, _, _, err := stepFn(cfg, page, badCI, nil, false, nil, false); !errors.Is(err, ErrStructure) {
+					t.Fatalf("%T StepChildFence(%d) = %v, want ErrStructure", br, badCI, err)
+				}
+			}
+			inHi := append(bytes.Clone(fittedFull[built-1]), 0xff)
+			hasAncLo := bytes.Compare(fittedFull[0], []byte{0x00}) > 0 && (fittedSeps[0].KeyExt == nil || bytes.Compare(fittedSeps[0].Key, []byte{0x00}) > 0)
+			var loBuf, hiBuf []byte
+			for ci := 0; ci <= built; ci++ {
+				loOut, hasLo, hiOut, hasHi, disarmed, err := stepFn(cfg, page, ci, loBuf, false, hiBuf, false)
+				if err != nil {
+					t.Fatalf("%T StepChildFence(ci=%d, root): %v", br, ci, err)
+				}
+				loBuf, hiBuf = loOut, hiOut
+				adjOvf := (ci > 0 && fittedSeps[ci-1].KeyExt != nil) || (ci < built && fittedSeps[ci].KeyExt != nil)
+				if adjOvf && !disarmed {
+					t.Fatalf("%T StepChildFence(ci=%d): adjacent KeyExt did not disarm", br, ci)
+				}
+				if !wantMarked && disarmed {
+					t.Fatalf("%T StepChildFence(ci=%d, root): disarmed without any marked KeyExt separator", br, ci)
+				}
+				if disarmed {
+					if hasLo || hasHi {
+						t.Fatalf("%T StepChildFence(ci=%d): disarmed returned hasLo=%v hasHi=%v", br, ci, hasLo, hasHi)
+					}
+				} else {
+					if hasLo != (ci > 0) || (ci > 0 && !bytes.Equal(loOut, fittedSeps[ci-1].Key)) {
+						t.Fatalf("%T StepChildFence(ci=%d) lo=(%x,%v), want (%x,%v)", br, ci, loOut, hasLo, fittedSeps[max(0, ci-1)].Key, ci > 0)
+					}
+					if hasHi != (ci < built) || (ci < built && !bytes.Equal(hiOut, fittedSeps[ci].Key)) {
+						t.Fatalf("%T StepChildFence(ci=%d) hi=(%x,%v), want (%x,%v)", br, ci, hiOut, hasHi, fittedSeps[min(built-1, ci)].Key, ci < built)
+					}
+				}
+				// Also verify stepping with incoming ancestor bounds [inLo, inHi).
+				loIn := append(loBuf[:0], 0x00)
+				hiIn := append(hiBuf[:0], inHi...)
+				loOut2, hasLo2, hiOut2, hasHi2, dis2, err2 := stepFn(cfg, page, ci, loIn, hasAncLo, hiIn, true)
+				if err2 != nil {
+					t.Fatalf("%T StepChildFence(ci=%d, bounded): %v", br, ci, err2)
+				}
+				loBuf, hiBuf = loOut2, hiOut2
+				if adjOvf && !dis2 {
+					t.Fatalf("%T StepChildFence(ci=%d, bounded): adjacent KeyExt did not disarm", br, ci)
+				}
+				if !wantMarked && dis2 {
+					t.Fatalf("%T StepChildFence(ci=%d, bounded): disarmed without any marked KeyExt separator", br, ci)
+				}
+				if dis2 {
+					if hasLo2 || hasHi2 {
+						t.Fatalf("%T StepChildFence(ci=%d, bounded): disarmed returned hasLo=%v hasHi=%v", br, ci, hasLo2, hasHi2)
+					}
+				} else {
+					wantLo := []byte{0x00}
+					wantHasLo := hasAncLo
+					if ci > 0 {
+						wantLo = fittedSeps[ci-1].Key
+						wantHasLo = true
+					}
+					wantHi := inHi
+					if ci < built {
+						wantHi = fittedSeps[ci].Key
+					}
+					if hasLo2 != wantHasLo || (wantHasLo && !bytes.Equal(loOut2, wantLo)) || !hasHi2 || !bytes.Equal(hiOut2, wantHi) {
+						t.Fatalf("%T StepChildFence(ci=%d, bounded) = ([%x,%v), [%x,%v)), want ([%x,%v), [%x,true))",
+							br, ci, loOut2, hasLo2, hiOut2, hasHi2, wantLo, wantHasLo, wantHi)
+					}
+				}
+			}
 
 			oracleChild := func(probe []byte) (int, UnitID) {
 				idx := sort.Search(len(fittedFull), func(i int) bool {
@@ -534,14 +711,35 @@ func TestPropBranchRoutingAndBufferedAlgebra(t *testing.T) {
 			checkRouting()
 
 			if _, ok := br.(BranchBuffered); ok {
+				winLo, winHi, winOK, winErr := windowOf(cfg, page)
+				if !winOK || winErr != nil {
+					t.Fatalf("missing buffer window: ok=%v err=%v", winOK, winErr)
+				}
+				useLargeMsgs := manyMsgs && (winHi-winLo >= 1600)
+				largeInPageRun := useLargeMsgs && (winHi-winLo >= UnitSize+1024)
 				nMsgs := rapid.IntRange(6, 36).Draw(t, "nMsgs")
+				if useLargeMsgs {
+					nMsgs = rapid.IntRange(68, 96).Draw(t, "nMsgsLarge") * (cfg.SpillDepth + 1)
+				}
 				msgs := make([]Msg, nMsgs)
 				for mIdx := 0; mIdx < nMsgs; mIdx++ {
-					mk := genEdgeKey(t, cfg, fmt.Sprintf("mk%d", mIdx))
+					var mk []byte
+					if useLargeMsgs {
+						mk = fmt.Appendf(nil, "m%04d/%02x", mIdx%113, byte(mIdx))
+					} else {
+						mk = genEdgeKey(t, cfg, fmt.Sprintf("mk%d", mIdx))
+					}
 					op := byte(1) // opPut
 					var mv []byte
 					if rapid.IntRange(0, 3).Draw(t, fmt.Sprintf("mop%d", mIdx)) == 0 {
 						op = 2 // opDel
+					} else if largeInPageRun {
+						// Guarantee > UnitSize (4096 B) packed message bytes on the
+						// in-page 0x05 run (even at SpillDepth == 0) so validateRunLarge
+						// is exercised directly on BranchBuffered.ValidateMessages.
+						mv = bytes.Repeat([]byte{byte(mIdx + 1)}, 72)
+					} else if useLargeMsgs {
+						mv = []byte{byte(mIdx + 1), byte(mIdx>>8 + 1)}
 					} else {
 						vLen := rapid.SampledFrom([]int{2, 64, 384}).Draw(t, fmt.Sprintf("mvl%d", mIdx))
 						mv = bytes.Repeat([]byte{byte(mIdx + 1)}, vLen)
@@ -634,8 +832,27 @@ func checkBufferedAlgebra(t *rapid.T, cfg *Config, page []byte, msgs []Msg) {
 func checkBufferedRuns(t rapid.TB, cfg *Config, page []byte, chain []ChainPage, sc *Scratch, arrivals []Msg) {
 	t.Helper()
 	bb := BranchBuffered{}
+	msgCheck := func(m Msg) error {
+		if m.Op != 1 && m.Op != 2 {
+			return StructError("bad message op")
+		}
+		return nil
+	}
 	if err := bb.Validate(cfg, page); err != nil {
 		t.Fatalf("BranchBuffered post-msg Validate: %v", err)
+	}
+	if err := bb.ValidateMessages(cfg, page, msgCheck); err != nil {
+		t.Fatalf("BranchBuffered ValidateMessages: %v", err)
+	}
+	// Non-quiescent 0x05 branch must be rejected by VerifyQuiescent and StepBufferedChildFence.
+	if err := bb.VerifyQuiescent(cfg, page, false); !errors.Is(err, ErrStructure) {
+		t.Fatalf("active BranchBuffered VerifyQuiescent(false) = %v, want ErrStructure", err)
+	}
+	if err := bb.VerifyQuiescent(cfg, page, true); !errors.Is(err, ErrStructure) {
+		t.Fatalf("active BranchBuffered VerifyQuiescent(true) = %v, want ErrStructure", err)
+	}
+	if _, _, _, _, _, err := StepBufferedChildFence(cfg, page, 0, nil, false, nil, false); !errors.Is(err, ErrStructure) {
+		t.Fatalf("active BranchBuffered StepBufferedChildFence = %v, want ErrStructure", err)
 	}
 	if fenced(page) != cfg.BufferFence || armed(page) != cfg.BufferFence {
 		t.Fatalf("live buffer fence flags %#x, configured %v", page[1], cfg.BufferFence)
@@ -648,7 +865,7 @@ func checkBufferedRuns(t rapid.TB, cfg *Config, page []byte, chain []ChainPage, 
 		if id != p.ID || sidecarCount(cfg, p.Buf) == 0 {
 			t.Fatalf("expected populated sidecar %d, link %d", p.ID, id)
 		}
-		if err := ValidateSidecarMessages(cfg, p.Buf, nil); err != nil {
+		if err := ValidateSidecarMessages(cfg, p.Buf, msgCheck); err != nil {
 			t.Fatalf("ValidateSidecarMessages(%d): %v", p.ID, err)
 		}
 		id = SidecarNext(p.Buf)
@@ -688,22 +905,70 @@ func checkBufferedRuns(t rapid.TB, cfg *Config, page []byte, chain []ChainPage, 
 	if err != nil {
 		t.Fatalf("BufferCount: %v", err)
 	}
-	for k := range latest {
-		probe := []byte(k)
-		wantLB := inCnt
-		for i := 0; i < inCnt; i++ {
-			im, err := bb.BufferAt(cfg, page, i)
-			if err != nil {
-				t.Fatalf("BufferAt(%d): %v", i, err)
-			}
-			if bytes.Compare(im.Key, probe) >= 0 {
-				wantLB = i
-				break
-			}
+	inMsgs := make([]Msg, inCnt)
+	for i := 0; i < inCnt; i++ {
+		im, err := bb.BufferAt(cfg, page, i)
+		if err != nil {
+			t.Fatalf("BufferAt(%d): %v", i, err)
 		}
-		gotLB, _, _, err := bb.BufferSeek(cfg, page, inCnt, probe, nil, nil, nil)
-		if err != nil || gotLB != wantLB {
-			t.Fatalf("BufferSeek(%x) = (%d, %v), want (%d, nil)", probe, gotLB, err, wantLB)
+		inMsgs[i] = im
+	}
+	var epFirst, epLast Msg
+	if epN, err := bb.BufferEndpoints(cfg, page, &epFirst, &epLast); err != nil || epN != inCnt || !sameMessage(epFirst, inMsgs[0]) || !sameMessage(epLast, inMsgs[inCnt-1]) {
+		t.Fatalf("BufferEndpoints=(%d, %v), want (%d, nil) matching endpoints", epN, err, inCnt)
+	}
+	seekProbes := [][]byte{{}, {0xff, 0xff, 0xff}}
+	for k := range latest {
+		pk := []byte(k)
+		seekProbes = append(seekProbes, pk, append(bytes.Clone(pk), 0x00))
+	}
+	for _, probe := range seekProbes {
+		wantLB := sort.Search(inCnt, func(i int) bool {
+			return bytes.Compare(inMsgs[i].Key, probe) >= 0
+		})
+		var prevM, curM Msg
+		gotLB, hasPrev, hasCur, err := bb.BufferSeek(cfg, page, inCnt, probe, msgCheck, &prevM, &curM)
+		if err != nil || gotLB != wantLB || hasPrev != (wantLB > 0) || hasCur != (wantLB < inCnt) {
+			t.Fatalf("BufferSeek(%x) = (%d, %v, %v, %v), want (%d, %v, %v, nil)",
+				probe, gotLB, hasPrev, hasCur, err, wantLB, wantLB > 0, wantLB < inCnt)
+		}
+		if hasPrev && !sameMessage(prevM, inMsgs[wantLB-1]) {
+			t.Fatalf("BufferSeek(%x) prev mismatch", probe)
+		}
+		if hasCur && !sameMessage(curM, inMsgs[wantLB]) {
+			t.Fatalf("BufferSeek(%x) cur mismatch", probe)
+		}
+	}
+	for _, p := range chain {
+		sCnt := sidecarCount(cfg, p.Buf)
+		sMsgs := make([]Msg, sCnt)
+		for i := 0; i < sCnt; i++ {
+			sm, err := SidecarAt(cfg, p.Buf, i)
+			if err != nil {
+				t.Fatalf("SidecarAt(%d): %v", i, err)
+			}
+			sMsgs[i] = sm
+		}
+		var sFirst, sLast Msg
+		if sEpN, err := SidecarEndpoints(cfg, p.Buf, &sFirst, &sLast); err != nil || sEpN != sCnt || !sameMessage(sFirst, sMsgs[0]) || !sameMessage(sLast, sMsgs[sCnt-1]) {
+			t.Fatalf("SidecarEndpoints=(%d, %v), want (%d, nil) matching endpoints", sEpN, err, sCnt)
+		}
+		for _, probe := range seekProbes {
+			wantSLB := sort.Search(sCnt, func(i int) bool {
+				return bytes.Compare(sMsgs[i].Key, probe) >= 0
+			})
+			var sPrev, sCur Msg
+			gotSLB, hasSPrev, hasSCur, err := SidecarSeek(cfg, p.Buf, sCnt, probe, msgCheck, &sPrev, &sCur)
+			if err != nil || gotSLB != wantSLB || hasSPrev != (wantSLB > 0) || hasSCur != (wantSLB < sCnt) {
+				t.Fatalf("SidecarSeek(%x) = (%d, %v, %v, %v), want (%d, %v, %v, nil)",
+					probe, gotSLB, hasSPrev, hasSCur, err, wantSLB, wantSLB > 0, wantSLB < sCnt)
+			}
+			if hasSPrev && !sameMessage(sPrev, sMsgs[wantSLB-1]) {
+				t.Fatalf("SidecarSeek(%x) prev mismatch", probe)
+			}
+			if hasSCur && !sameMessage(sCur, sMsgs[wantSLB]) {
+				t.Fatalf("SidecarSeek(%x) cur mismatch", probe)
+			}
 		}
 	}
 }
@@ -797,7 +1062,24 @@ func FuzzNodeCorruptPageNoPanic(f *testing.F) {
 				t.Fatalf("%s error %v does not wrap ErrCorrupt+(ErrStructure|ErrDigest)", where, err)
 			}
 		}
+		msgCheck := func(m Msg) error {
+			if m.Op != 1 && m.Op != 2 {
+				return StructError("bad message op")
+			}
+			return nil
+		}
+		checkStepVerdicts := func(stepFn func(*Config, []byte, int, []byte, bool, []byte, bool) ([]byte, bool, []byte, bool, bool, error), scnt int) {
+			var loScratch, hiScratch [32]byte
+			for _, ci := range []int{-1, 0, 1, scnt, scnt + 1} {
+				_, _, _, _, _, err := stepFn(cfg, page, ci, nil, false, nil, false)
+				checkVerdict("StepChildFence(root)", err)
+				_, _, _, _, _, err = stepFn(cfg, page, ci, append(loScratch[:0], "a"...), true, append(hiScratch[:0], "zzz"...), true)
+				checkVerdict("StepChildFence(bounded)", err)
+			}
+		}
 		checkReaderVerdicts := func() {
+			_, _, bErr := AppendBranchChildren(cfg, page, nil)
+			checkVerdict("AppendBranchChildren", bErr)
 			switch TypeOf(page) {
 			case PageLeafInterleaved:
 				_, _, _, _, err := LeafInterleaved{}.Search(cfg, page, []byte("k00010"), &kb, tc)
@@ -808,21 +1090,48 @@ func FuzzNodeCorruptPageNoPanic(f *testing.F) {
 				checkVerdict("LeafSegregated.Search", err)
 				checkVerdict("LeafSegregated.DecodeAll", LeafSegregated{}.DecodeAll(cfg, page, &kb, func(_, _ []byte, _ *KeyExtentRef, _ *ExtentRef) {}))
 			case PageBranchPlain:
-				_, _, err := BranchPlain{}.DescendIdx(cfg, page, []byte("k00010"), tc)
+				bp := BranchPlain{}
+				_, _, err := bp.DescendIdx(cfg, page, []byte("k00010"), tc)
 				checkVerdict("BranchPlain.DescendIdx", err)
-				checkVerdict("BranchPlain.DecodeAll", BranchPlain{}.DecodeAll(cfg, page, &kb, func(Sep) {}))
+				checkVerdict("BranchPlain.DecodeAll", bp.DecodeAll(cfg, page, &kb, func(Sep) {}))
+				_, err = bp.AppendChildren(cfg, page, nil)
+				checkVerdict("BranchPlain.AppendChildren", err)
+				checkStepVerdicts(StepPlainChildFence, bp.SepCount(cfg, page))
 			case PageBranchSegBase:
-				_, _, err := BranchSegregated{}.DescendIdx(cfg, page, []byte("k00010"), tc)
+				bs := BranchSegregated{}
+				_, _, err := bs.DescendIdx(cfg, page, []byte("k00010"), tc)
 				checkVerdict("BranchSegregated.DescendIdx", err)
-				checkVerdict("BranchSegregated.DecodeAll", BranchSegregated{}.DecodeAll(cfg, page, &kb, func(Sep) {}))
+				checkVerdict("BranchSegregated.DecodeAll", bs.DecodeAll(cfg, page, &kb, func(Sep) {}))
+				_, err = bs.AppendChildren(cfg, page, nil)
+				checkVerdict("BranchSegregated.AppendChildren", err)
+				checkStepVerdicts(StepSegregatedChildFence, bs.SepCount(cfg, page))
 			case PageBranchSegBuffer:
-				_, _, err := BranchBuffered{}.DescendIdx(cfg, page, []byte("k00010"), tc)
+				bb := BranchBuffered{}
+				_, _, err := bb.DescendIdx(cfg, page, []byte("k00010"), tc)
 				checkVerdict("BranchBuffered.DescendIdx", err)
-				checkVerdict("BranchBuffered.DecodeAll", BranchBuffered{}.DecodeAll(cfg, page, &kb, func(Sep) {}))
-				_, _, serr := BranchBuffered{}.Sidecar(cfg, page)
+				checkVerdict("BranchBuffered.DecodeAll", bb.DecodeAll(cfg, page, &kb, func(Sep) {}))
+				_, err = bb.AppendChildren(cfg, page, nil)
+				checkVerdict("BranchBuffered.AppendChildren", err)
+				checkStepVerdicts(StepBufferedChildFence, bb.SepCount(cfg, page))
+				checkVerdict("BranchBuffered.VerifyQuiescent(false)", bb.VerifyQuiescent(cfg, page, false))
+				checkVerdict("BranchBuffered.VerifyQuiescent(true)", bb.VerifyQuiescent(cfg, page, true))
+				checkVerdict("BranchBuffered.ValidateMessages", bb.ValidateMessages(cfg, page, msgCheck))
+				var m0, m1 Msg
+				n, eErr := bb.BufferEndpoints(cfg, page, &m0, &m1)
+				checkVerdict("BranchBuffered.BufferEndpoints", eErr)
+				_, _, _, skErr := bb.BufferSeek(cfg, page, n, []byte("k00010"), msgCheck, &m0, &m1)
+				checkVerdict("BranchBuffered.BufferSeek", skErr)
+				_, _, serr := bb.Sidecar(cfg, page)
 				checkVerdict("BranchBuffered.Sidecar", serr)
-				_, merr := BranchBuffered{}.MergedRun(cfg, page, nil, &sc, nil)
+				_, merr := bb.MergedRun(cfg, page, nil, &sc, nil)
 				checkVerdict("BranchBuffered.MergedRun", merr)
+			case PageBufferSidecar:
+				checkVerdict("ValidateSidecarMessages", ValidateSidecarMessages(cfg, page, msgCheck))
+				var m0, m1 Msg
+				n, eErr := SidecarEndpoints(cfg, page, &m0, &m1)
+				checkVerdict("SidecarEndpoints", eErr)
+				_, _, _, skErr := SidecarSeek(cfg, page, n, []byte("k00010"), msgCheck, &m0, &m1)
+				checkVerdict("SidecarSeek", skErr)
 			}
 		}
 
@@ -837,7 +1146,8 @@ func FuzzNodeCorruptPageNoPanic(f *testing.F) {
 				BranchPlain{}.Validate(cfg, page),
 				BranchSegregated{}.Validate(cfg, page),
 				BranchBuffered{}.Validate(cfg, page),
-				ValidateSidecarMessages(cfg, page, nil),
+				BranchBuffered{}.ValidateMessages(cfg, page, msgCheck),
+				ValidateSidecarMessages(cfg, page, msgCheck),
 			} {
 				checkVerdict("ConcreteValidate", v)
 			}
