@@ -648,8 +648,8 @@ func checkBufferedRuns(t rapid.TB, cfg *Config, page []byte, chain []ChainPage, 
 		if id != p.ID || sidecarCount(cfg, p.Buf) == 0 {
 			t.Fatalf("expected populated sidecar %d, link %d", p.ID, id)
 		}
-		if err := ValidateSidecar(cfg, p.Buf); err != nil {
-			t.Fatalf("ValidateSidecar(%d): %v", p.ID, err)
+		if err := ValidateSidecarMessages(cfg, p.Buf, nil); err != nil {
+			t.Fatalf("ValidateSidecarMessages(%d): %v", p.ID, err)
 		}
 		id = SidecarNext(p.Buf)
 	}
@@ -701,9 +701,9 @@ func checkBufferedRuns(t rapid.TB, cfg *Config, page []byte, chain []ChainPage, 
 				break
 			}
 		}
-		gotLB, err := bb.BufferLowerBound(cfg, page, inCnt, probe, nil)
+		gotLB, _, _, err := bb.BufferSeek(cfg, page, inCnt, probe, nil, nil, nil)
 		if err != nil || gotLB != wantLB {
-			t.Fatalf("BufferLowerBound(%x) = (%d, %v), want (%d, nil)", probe, gotLB, err, wantLB)
+			t.Fatalf("BufferSeek(%x) = (%d, %v), want (%d, nil)", probe, gotLB, err, wantLB)
 		}
 	}
 }
@@ -837,7 +837,7 @@ func FuzzNodeCorruptPageNoPanic(f *testing.F) {
 				BranchPlain{}.Validate(cfg, page),
 				BranchSegregated{}.Validate(cfg, page),
 				BranchBuffered{}.Validate(cfg, page),
-				ValidateSidecar(cfg, page),
+				ValidateSidecarMessages(cfg, page, nil),
 			} {
 				checkVerdict("ConcreteValidate", v)
 			}
@@ -1375,11 +1375,11 @@ func FuzzOverflowHeadUntrustedBytes(f *testing.F) {
 // FuzzBufferedDualPageAndSidecarChainUntrustedBytes simultaneously mutates a
 // 0x05 buffered branch page and a two-page 0x07 sidecar chain across 4..64 KiB
 // geometries (including Encrypted and BufferFence), verifying:
-//  1. Validate, ValidateSidecar, Sidecar, SidecarCount, SidecarAt, SidecarNext,
+//  1. Validate, ValidateSidecarMessages, Sidecar, SidecarCount, SidecarAt, SidecarNext,
 //     SidecarRead, BufferCount, BufferAt, BufferRead, and 1-/2-page MergedRun
 //     never panic on simultaneously untrusted (page, side1, side2) slices and
 //     wrap any error in ErrCorrupt+(ErrStructure|ErrDigest);
-//  2. Whenever Validate(page) == nil and ValidateSidecar(side1) == nil, writers
+//  2. Whenever Validate(page) == nil and ValidateSidecarMessages(side1, nil) == nil, writers
 //     (SpillMessage, AppendMessage, ResetBuffer, SetSidecar) never panic.
 func FuzzBufferedDualPageAndSidecarChainUntrustedBytes(f *testing.F) {
 	f.Add(byte(0x00), []byte{0x00, 0x00, 0x01, 0x02}, []byte{0x00, 0x0c, 0x99, 0x01}, []byte{0x0f, 0xfc, 0xff, 0x7f})
@@ -1506,10 +1506,10 @@ func FuzzBufferedDualPageAndSidecarChainUntrustedBytes(f *testing.F) {
 		bb := BranchBuffered{}
 		pErr := bb.Validate(cfg, page)
 		checkErr("BranchBuffered.Validate", pErr)
-		s1Err := ValidateSidecar(cfg, s1)
-		checkErr("ValidateSidecar(s1)", s1Err)
-		s2Err := ValidateSidecar(cfg, s2)
-		checkErr("ValidateSidecar(s2)", s2Err)
+		s1Err := ValidateSidecarMessages(cfg, s1, nil)
+		checkErr("ValidateSidecarMessages(s1)", s1Err)
+		s2Err := ValidateSidecarMessages(cfg, s2, nil)
+		checkErr("ValidateSidecarMessages(s2)", s2Err)
 
 		// Readers must survive arbitrary untrusted (page, s1, s2) regardless of Validate verdict.
 		_, _, err := bb.Sidecar(cfg, page)
@@ -1524,8 +1524,8 @@ func FuzzBufferedDualPageAndSidecarChainUntrustedBytes(f *testing.F) {
 		}
 		_, _, err = bb.BufferRead(cfg, page, []byte("k/0010/00000001"))
 		checkErr("BufferRead", err)
-		_, err = bb.BufferLowerBound(cfg, page, cnt, []byte("k/0010/00000001"), nil)
-		checkErr("BufferLowerBound", err)
+		_, _, _, err = bb.BufferSeek(cfg, page, cnt, []byte("k/0010/00000001"), nil, nil, nil)
+		checkErr("BufferSeek", err)
 		_, err = bb.CanSpill(cfg, page, s1, Msg{Op: 1, Key: []byte("k/0010/00000001"), Val: []byte("v")})
 		checkErr("CanSpill", err)
 
@@ -1541,8 +1541,8 @@ func FuzzBufferedDualPageAndSidecarChainUntrustedBytes(f *testing.F) {
 			}
 			_, _, err = SidecarRead(cfg, sp, []byte("k/0010/00000001"))
 			checkErr("SidecarRead", err)
-			_, err = SidecarLowerBound(cfg, sp, scnt, []byte("k/0010/00000001"), nil)
-			checkErr("SidecarLowerBound", err)
+			_, _, _, err = SidecarSeek(cfg, sp, scnt, []byte("k/0010/00000001"), nil, nil, nil)
+			checkErr("SidecarSeek", err)
 		}
 
 		var sc Scratch
@@ -1813,7 +1813,7 @@ func TestSpecializedNodePathsAndGuards(t *testing.T) {
 		}
 	})
 
-	t.Run("ArmSidecar-CanSpill-BufferRead-BufferLowerBound-and-negative-controls", func(t *testing.T) {
+	t.Run("ArmSidecar-CanSpill-BufferRead-BufferSeek-and-negative-controls", func(t *testing.T) {
 		cfg := &Config{PageSize: 4096, SuffixWidth: 8, BufferFence: true, SpillDepth: 2, Checksums: true}
 		bb := BranchBuffered{}
 		page := make([]byte, cfg.PageSize)
@@ -1906,7 +1906,7 @@ func TestSpecializedNodePathsAndGuards(t *testing.T) {
 		if err := bb.Validate(cfg, page); err != nil {
 			t.Fatalf("post-ArmSidecar page Validate: %v", err)
 		}
-		if err := ValidateSidecar(cfg, emptySide); err != nil {
+		if err := ValidateSidecarMessages(cfg, emptySide, nil); err != nil {
 			t.Fatalf("post-ArmSidecar side Validate: %v", err)
 		}
 		// Fence stayed armed, widened its max bound over trigger ("w/25/..."), and covers spilled messages ("m/12/...".."m/18/...").
@@ -1951,20 +1951,20 @@ func TestSpecializedNodePathsAndGuards(t *testing.T) {
 		}
 		checkMessageOrder(t, merged, append(append(slices.Clone(seed), trigger), nextMsg))
 
-		// BufferLowerBound positive & negative controls.
-		if lb, err := bb.BufferLowerBound(cfg, page, 1, []byte("m/12/00000004"), nil); err != nil || lb != 0 {
-			t.Fatalf("BufferLowerBound exact = (%d, %v), want (0, nil)", lb, err)
+		// BufferSeek positive & negative controls.
+		if lb, _, _, err := bb.BufferSeek(cfg, page, 1, []byte("m/12/00000004"), nil, nil, nil); err != nil || lb != 0 {
+			t.Fatalf("BufferSeek exact = (%d, %v), want (0, nil)", lb, err)
 		}
-		if lb, err := bb.BufferLowerBound(cfg, page, 1, []byte("x/99/00000001"), nil); err != nil || lb != 1 {
-			t.Fatalf("BufferLowerBound past = (%d, %v), want (1, nil)", lb, err)
+		if lb, _, _, err := bb.BufferSeek(cfg, page, 1, []byte("x/99/00000001"), nil, nil, nil); err != nil || lb != 1 {
+			t.Fatalf("BufferSeek past = (%d, %v), want (1, nil)", lb, err)
 		}
-		if _, err := bb.BufferLowerBound(cfg, page, 2, []byte("m/12"), nil); !errors.Is(err, ErrStructure) {
-			t.Fatalf("BufferLowerBound stale count = %v, want ErrStructure", err)
+		if _, _, _, err := bb.BufferSeek(cfg, page, 2, []byte("m/12"), nil, nil, nil); !errors.Is(err, ErrStructure) {
+			t.Fatalf("BufferSeek stale count = %v, want ErrStructure", err)
 		}
 		foreign := make([]byte, cfg.PageSize)
 		(BranchSegregated{}).Build(cfg, foreign, seps, 1)
-		if _, err := bb.BufferLowerBound(cfg, foreign, 0, []byte("m"), nil); !errors.Is(err, ErrStructure) {
-			t.Fatalf("BufferLowerBound foreign = %v, want ErrStructure", err)
+		if _, _, _, err := bb.BufferSeek(cfg, foreign, 0, []byte("m"), nil, nil, nil); !errors.Is(err, ErrStructure) {
+			t.Fatalf("BufferSeek foreign = %v, want ErrStructure", err)
 		}
 
 		// Negative control: rotted used-bytes trailer mismatch in SpillMessage must fail closed without mutating page or side.
@@ -2115,7 +2115,7 @@ func TestSpecializedNodePathsAndGuards(t *testing.T) {
 		if err := bb.Validate(cfg, apPage); err != nil {
 			t.Fatalf("aliased ArmSidecar page Validate: %v", err)
 		}
-		if err := ValidateSidecar(cfg, side); err != nil {
+		if err := ValidateSidecarMessages(cfg, side, nil); err != nil {
 			t.Fatalf("aliased ArmSidecar side Validate: %v", err)
 		}
 		if got, found, err := bb.BufferRead(cfg, apPage, []byte(akStr)); err != nil || !found || string(got.Val) != avStr {
@@ -2152,7 +2152,7 @@ func TestSpecializedNodePathsAndGuards(t *testing.T) {
 		if err := bb.Validate(cfg, apPage); err != nil {
 			t.Fatalf("aliased SpillMessage page Validate: %v", err)
 		}
-		if err := ValidateSidecar(cfg, side); err != nil {
+		if err := ValidateSidecarMessages(cfg, side, nil); err != nil {
 			t.Fatalf("aliased SpillMessage side Validate: %v", err)
 		}
 		if got, found, err := bb.BufferRead(cfg, apPage, []byte(skStr)); err != nil || !found || string(got.Val) != svStr {

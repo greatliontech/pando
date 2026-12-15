@@ -1478,11 +1478,13 @@ func TestScrubRejectsMalformedFramesBeforeChasingUntrustedPointers(t *testing.T)
 			if node.TypeOf(tx.r.Run(b1, 1)) != plain.Type() {
 				return fmt.Errorf("root child %d is not a branch", b1)
 			}
-			return plain.Children(&cfg, tx.r.Run(b1, 1), func(node.UnitID) { b1Kids++ })
+			kids, err := plain.AppendChildren(&cfg, tx.r.Run(b1, 1), nil)
+			b1Kids = len(kids)
+			return err
 		}); err != nil || b1Kids == 0 {
 			t.Fatalf("fixture: b1=%d kids=%d err=%v", b1, b1Kids, err)
 		}
-		// Rot ExtOrZero [10:12] on interior branch b1: Children would still
+		// Rot ExtOrZero [10:12] on interior branch b1: AppendChildren would still
 		// succeed, so Validate must reject b1 before descending into its kids.
 		rotAt(t, path, b1, 10, []byte{0x01, 0x00})
 		rep, err := db.Scrub(context.Background())

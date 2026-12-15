@@ -437,7 +437,7 @@ func FuzzRecoverStoreUntrustedBytes(f *testing.F) {
 
 // FuzzCipherRecoverAndOpenUntrustedBytes feeds untrusted byte slices, unit IDs,
 // unit counts (1..16), follower counts (0..20), and destination capacities into
-// RecoverWithCipher, Cipher.OpenFrame, and Cipher.OpenOverflowBody.
+// RecoverSlots, Cipher.OpenFrame, and Cipher.OpenOverflowBody.
 func FuzzCipherRecoverAndOpenUntrustedBytes(f *testing.F) {
 	key := bytes.Repeat([]byte{0x55}, KeySize)
 	salt := [SaltSize]byte{9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 11, 12, 13, 14, 15, 16}
@@ -479,7 +479,7 @@ func FuzzCipherRecoverAndOpenUntrustedBytes(f *testing.F) {
 		f.Fatal(err)
 	}
 
-	// Seed 0: authenticated success on RecoverWithCipher (304B pair) and OpenFrame (units=1, firstUnit=2).
+	// Seed 0: authenticated success on RecoverSlots (304B pair) and OpenFrame (units=1, firstUnit=2).
 	f.Add(encSlotPair[:], []byte{}, validAuth[:], uint64(2), byte(0x00))
 	// Seed 1: authenticated success on OpenOverflowBody (followers=1, firstUnit=4, validAuth).
 	f.Add(encSlotPair[:], []byte{}, validAuth[:], uint64(4), byte(0x01))
@@ -489,20 +489,20 @@ func FuzzCipherRecoverAndOpenUntrustedBytes(f *testing.F) {
 	f.Add([]byte{}, []byte{}, []byte{}, uint64(0), byte(0xff))
 
 	f.Fuzz(func(t *testing.T, slotBytes, payload, auth []byte, firstUnit uint64, mode byte) {
-		// 1. RecoverWithCipher with both valid Cipher and nil Cipher.
+		// 1. RecoverSlots with both valid Cipher and nil Cipher.
 		half := len(slotBytes) / 2
 		sA, sB := slotBytes[:half], slotBytes[half:]
 		for _, ciph := range []*Cipher{c, nil} {
-			_, slot, rerr := RecoverWithCipher(sA, sB, ciph)
+			_, slot, _, rerr := RecoverSlots(sA, sB, ciph)
 			if rerr == nil {
 				if slot != 0 && slot != 1 {
-					t.Fatalf("RecoverWithCipher invalid slot %d", slot)
+					t.Fatalf("RecoverSlots invalid slot %d", slot)
 				}
 			} else if !errors.Is(rerr, ErrNoValidMeta) &&
 				!errors.Is(rerr, ErrInvalidKey) &&
 				!errors.Is(rerr, ErrTamperedMeta) &&
 				!errors.Is(rerr, ErrMetaStructure) {
-				t.Fatalf("RecoverWithCipher unexpected error: %v", rerr)
+				t.Fatalf("RecoverSlots unexpected error: %v", rerr)
 			}
 		}
 

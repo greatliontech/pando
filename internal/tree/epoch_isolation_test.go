@@ -103,7 +103,7 @@ func TestCrossLayoutBranchAndMultiUnitOverlapRejectBatchWritable(t *testing.T) {
 
 				// (b) Relocate on below-window committed rootID (< bound) pointing to liveLeaf (>= bound)!
 				victimRelo := NewWriter(cfg, ll.leaf, bl.branch, rootID, mp, nil)
-				_, _, rerr := victimRelo.Relocate(bound, 16, func(int, int, int) bool { return true })
+				_, _, rerr := victimRelo.RelocateRange(bound, ^node.UnitID(0), 16, func(int, int, int) bool { return true }, nil)
 				if !errors.Is(rerr, ErrCorrupt) || !errors.Is(rerr, errCommittedRefsWritable) {
 					t.Fatalf("Relocate leaf target err = %v, want errCommittedRefsWritable", rerr)
 				}
@@ -146,7 +146,7 @@ func TestCrossLayoutBranchAndMultiUnitOverlapRejectBatchWritable(t *testing.T) {
 							t.Fatalf("RelinkSidecar: ok=%v err=%v", ok, err)
 						}
 						vr := NewWriter(cfg, ll.leaf, bb, sRoot, mpS, nil)
-						_, _, serr := vr.Relocate(reloBound, 16, func(int, int, int) bool { return true })
+						_, _, serr := vr.RelocateRange(reloBound, ^node.UnitID(0), 16, func(int, int, int) bool { return true }, nil)
 						if !errors.Is(serr, ErrCorrupt) || !errors.Is(serr, errCommittedRefsWritable) {
 							t.Fatalf("Relocate sidecar aboveBound=%v err = %v, want errCommittedRefsWritable", aboveBound, serr)
 						}
@@ -296,7 +296,7 @@ func TestCrossLayoutBranchAndMultiUnitOverlapRejectBatchWritable(t *testing.T) {
 					case "drop", "root-overlap-drop":
 						err = tr.Drop()
 					case "relocate", "root-overlap-relocate":
-						_, _, err = tr.Relocate(bound, 16, func(int, int, int) bool { return true })
+						_, _, err = tr.RelocateRange(bound, ^node.UnitID(0), 16, func(int, int, int) bool { return true }, nil)
 					}
 					if !errors.Is(err, ErrCorrupt) || !errors.Is(err, errCommittedRefsWritable) {
 						t.Fatalf("%s err = %v, want errCommittedRefsWritable", op, err)
@@ -527,9 +527,9 @@ func TestCommittedExtentRefsToWritableRunsRejectedAcrossOps(t *testing.T) {
 							return []byte("fresh"), []byte("v"), true, nil
 						})
 					case "relocate-above":
-						_, _, err = tr.Relocate(boundAbove, 32, func(int, int, int) bool { return true })
+						_, _, err = tr.RelocateRange(boundAbove, ^node.UnitID(0), 32, func(int, int, int) bool { return true }, nil)
 					case "relocate-below":
-						_, _, err = tr.Relocate(boundBelow, 32, func(int, int, int) bool { return true })
+						_, _, err = tr.RelocateRange(boundBelow, ^node.UnitID(0), 32, func(int, int, int) bool { return true }, nil)
 					}
 					if !errors.Is(err, ErrCorrupt) || !errors.Is(err, errCommittedRefsWritable) || !strings.Contains(err.Error(), "committed frame references uncommitted writable unit") {
 						t.Fatalf("%s err = %v, want errCommittedRefsWritable", op, err)

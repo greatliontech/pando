@@ -224,9 +224,9 @@ func TestRecoverWithCipher(t *testing.T) {
 	EncodeMeta(uA[:SlotSize], mA)
 	EncodeMeta(uB[:SlotSize], mB)
 
-	got, slot, err := RecoverWithCipher(uA[:], uB[:], nil)
-	if err != nil || slot != 1 || got != mB {
-		t.Fatalf("RecoverWithCipher(unencrypted) = (%+v, %d, %v), want (%+v, 1, nil)", got, slot, err, mB)
+	got, slot, both, err := RecoverSlots(uA[:], uB[:], nil)
+	if err != nil || !both || slot != 1 || got != mB {
+		t.Fatalf("RecoverSlots(unencrypted) = (%+v, %d, %v, %v), want (%+v, 1, true, nil)", got, slot, both, err, mB)
 	}
 
 	var key [KeySize]byte
@@ -243,8 +243,8 @@ func TestRecoverWithCipher(t *testing.T) {
 	}
 
 	// Encrypted cipher against unencrypted store -> ErrInvalidKey.
-	if _, _, err := RecoverWithCipher(uA[:], uB[:], c1); !errors.Is(err, ErrInvalidKey) {
-		t.Fatalf("RecoverWithCipher(c1 on unencrypted) = %v, want ErrInvalidKey", err)
+	if _, _, _, err := RecoverSlots(uA[:], uB[:], c1); !errors.Is(err, ErrInvalidKey) {
+		t.Fatalf("RecoverSlots(c1 on unencrypted) = %v, want ErrInvalidKey", err)
 	}
 
 	// 2. Encrypted slots with matching Cipher (zero allocations on steady path).
@@ -257,15 +257,15 @@ func TestRecoverWithCipher(t *testing.T) {
 	if err := EncodeMetaSlot(eB[:], 1, emB, c1); err != nil {
 		t.Fatal(err)
 	}
-	gotEnc, slotEnc, err := RecoverWithCipher(eA[:], eB[:], c1)
-	if err != nil || slotEnc != 1 || gotEnc != emB {
-		t.Fatalf("RecoverWithCipher(encrypted) = (%+v, %d, %v), want (%+v, 1, nil)", gotEnc, slotEnc, err, emB)
+	gotEnc, slotEnc, bothEnc, err := RecoverSlots(eA[:], eB[:], c1)
+	if err != nil || !bothEnc || slotEnc != 1 || gotEnc != emB {
+		t.Fatalf("RecoverSlots(encrypted) = (%+v, %d, %v, %v), want (%+v, 1, true, nil)", gotEnc, slotEnc, bothEnc, err, emB)
 	}
-	if _, _, err := RecoverWithCipher(eA[:], eB[:], nil); !errors.Is(err, ErrInvalidKey) {
-		t.Fatalf("RecoverWithCipher(nil on encrypted) = %v, want ErrInvalidKey", err)
+	if _, _, _, err := RecoverSlots(eA[:], eB[:], nil); !errors.Is(err, ErrInvalidKey) {
+		t.Fatalf("RecoverSlots(nil on encrypted) = %v, want ErrInvalidKey", err)
 	}
-	if _, _, err := RecoverWithCipher(eA[:], eB[:], c2); !errors.Is(err, ErrTamperedMeta) {
-		t.Fatalf("RecoverWithCipher(mismatched salt) = %v, want ErrTamperedMeta", err)
+	if _, _, _, err := RecoverSlots(eA[:], eB[:], c2); !errors.Is(err, ErrTamperedMeta) {
+		t.Fatalf("RecoverSlots(mismatched salt) = %v, want ErrTamperedMeta", err)
 	}
 }
 
@@ -299,21 +299,21 @@ func TestSlotEncodedSizeAndEnvelopeValidMatrix(t *testing.T) {
 	if err := EncodeMetaSlot(plainSlot[:SlotSize], 0, plainMeta, nil); err != nil {
 		t.Fatal(err)
 	}
-	if !SlotEnvelopeValid(plainSlot[:SlotSize]) {
-		t.Fatal("SlotEnvelopeValid(valid plain slot) = false, want true")
+	if ok, enc := checkSlotEnvelope(plainSlot[:SlotSize]); !ok || enc {
+		t.Fatalf("checkSlotEnvelope(valid plain slot) = (%v, %v), want (true, false)", ok, enc)
 	}
-	if !SlotEnvelopeValid(plainSlot[:]) {
-		t.Fatal("SlotEnvelopeValid(valid plain slot in 152B buffer) = false, want true")
+	if ok, enc := checkSlotEnvelope(plainSlot[:]); !ok || enc {
+		t.Fatalf("checkSlotEnvelope(valid plain slot in 152B buffer) = (%v, %v), want (true, false)", ok, enc)
 	}
-	if SlotEnvelopeValid(plainSlot[:SlotSize-1]) {
-		t.Fatal("SlotEnvelopeValid(truncated plain slot) = true, want false")
+	if ok, enc := checkSlotEnvelope(plainSlot[:SlotSize-1]); ok || enc {
+		t.Fatalf("checkSlotEnvelope(truncated plain slot) = (%v, %v), want (false, false)", ok, enc)
 	}
 
 	for _, off := range []int{0, 8, 20, 95} {
 		corrupt := plainSlot
 		corrupt[off] ^= 0x01
-		if SlotEnvelopeValid(corrupt[:SlotSize]) {
-			t.Fatalf("SlotEnvelopeValid(plain corrupted at %d) = true, want false", off)
+		if ok, enc := checkSlotEnvelope(corrupt[:SlotSize]); ok || enc {
+			t.Fatalf("checkSlotEnvelope(plain corrupted at %d) = (%v, %v), want (false, false)", off, ok, enc)
 		}
 	}
 
@@ -329,17 +329,17 @@ func TestSlotEncodedSizeAndEnvelopeValidMatrix(t *testing.T) {
 	if err := EncodeMetaSlot(encSlot[:], 1, encMeta, c); err != nil {
 		t.Fatal(err)
 	}
-	if !SlotEnvelopeValid(encSlot[:]) {
-		t.Fatal("SlotEnvelopeValid(valid encrypted slot) = false, want true")
+	if ok, enc := checkSlotEnvelope(encSlot[:]); !ok || !enc {
+		t.Fatalf("checkSlotEnvelope(valid encrypted slot) = (%v, %v), want (true, true)", ok, enc)
 	}
-	if SlotEnvelopeValid(encSlot[:EncryptedSlotSize-1]) {
-		t.Fatal("SlotEnvelopeValid(truncated encrypted slot) = true, want false")
+	if ok, enc := checkSlotEnvelope(encSlot[:EncryptedSlotSize-1]); ok || enc {
+		t.Fatalf("checkSlotEnvelope(truncated encrypted slot) = (%v, %v), want (false, false)", ok, enc)
 	}
 	for _, off := range []int{0, 16, 88, 96, 120, 151} {
 		corrupt := encSlot
 		corrupt[off] ^= 0x80
-		if SlotEnvelopeValid(corrupt[:]) {
-			t.Fatalf("SlotEnvelopeValid(encrypted corrupted at %d) = true, want false", off)
+		if ok, enc := checkSlotEnvelope(corrupt[:]); ok || enc {
+			t.Fatalf("checkSlotEnvelope(encrypted corrupted at %d) = (%v, %v), want (false, false)", off, ok, enc)
 		}
 	}
 }

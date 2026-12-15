@@ -276,10 +276,8 @@ func TestTxMutatingRegistryVerbsPoisonOnCorruption(t *testing.T) {
 						if node.TypeOf(rb) != node.PageBranchPlain {
 							return fmt.Errorf("expected split registry branch root, got %#x", node.TypeOf(rb))
 						}
-						var kids []node.UnitID
-						if err := (node.BranchPlain{}).Children(&db2.regCfg, rb, func(id node.UnitID) {
-							kids = append(kids, id)
-						}); err != nil {
+						kids, err := (node.BranchPlain{}).AppendChildren(&db2.regCfg, rb, nil)
+						if err != nil {
 							return err
 						}
 						rightRegLeaf = kids[len(kids)-1]

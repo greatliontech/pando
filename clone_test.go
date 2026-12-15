@@ -570,7 +570,7 @@ func BenchmarkCloneTo(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	next := 0
-	for b.Loop() {
+	for i := 0; i < b.N; i++ {
 		if next == len(dstPaths) {
 			b.StopTimer()
 			for _, p := range dstPaths {

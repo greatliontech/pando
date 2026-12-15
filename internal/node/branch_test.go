@@ -17,6 +17,8 @@ type sepCorpus struct {
 	Keys [][]byte
 }
 
+func segbHeapBase(c *Config, n int) int { return branchStart(c) + head4Size*n + 2*(n+1) }
+
 // minSeparator returns the shortest key s with left < s <= right: right's
 // prefix one byte past the divergence point. Real branches store these,
 // and their shortness is what makes per-cell overhead dominate.
@@ -298,7 +300,7 @@ func auditBranch(t *testing.T, cfg *Config, b branch, page []byte, want int, op 
 		for i := 0; i < n; i++ {
 			off := int(le.Uint16(page[dirBase+2*i:]))
 			end := int(le.Uint16(page[dirBase+2*(i+1):]))
-			if got, want := getHead4(page[bs+head4Size*i:]), head4(page[hb+off:hb+end]); got != want {
+			if got, want := getHead4At(page[bs:], i), head4(page[hb+off:hb+end]); got != want {
 				t.Fatalf("op %d: SepHeads[%d] = %#08x, want %#08x", op, i, got, want)
 			}
 		}
@@ -435,7 +437,7 @@ func TestBranchGoldenEncoding(t *testing.T) {
 		// Contiguous 4-byte post-prefix SepHeads immediately after child 0.
 		wantHeads := []uint32{head4([]byte("aa")), head4([]byte("mm")), head4([]byte("zz"))}
 		for i, w := range wantHeads {
-			if got := getHead4(page[bs+head4Size*i:]); got != w {
+			if got := getHead4At(page[bs:], i); got != w {
 				t.Fatalf("SepHeads[%d] = %#08x, want %#08x", i, got, w)
 			}
 		}

@@ -992,7 +992,7 @@ func TestCloseClearsInFlightDefragCircuitAndScrubMalformedRootRegistry(t *testin
 	t.Run("scrub-malformed-nochecksums-registry-root-and-nonroot-validate", func(t *testing.T) {
 		// 1. Single-page registry root: corrupt pageDataEnd [6:8] to 13 (which
 		// ExtentRefs at ExtentCount==0 and DecodeAll both accept, so ONLY
-		// reg.ScrubRecords's Validate catches it).
+		// reg.ScrubRecordsContext's Validate catches it).
 		db, path := openTemp(t, Options{NoChecksums: true})
 		defer db.Close()
 		if err := db.Update(context.Background(), func(tx *Tx) error {
@@ -1411,7 +1411,7 @@ func TestCompactAndDefragRollbackStateAndCountersOnFailure(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		// Advance one commit so retired pages become eligible in DefragTargets.
+		// Advance one commit so retired pages become eligible in DefragTargetsScratch.
 		if err := db.Update(context.Background(), func(tx *Tx) error {
 			t2, err := tx.Tree("02-victim")
 			if err != nil {

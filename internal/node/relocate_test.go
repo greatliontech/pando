@@ -262,7 +262,7 @@ func TestExtentRefsProperty(t *testing.T) {
 				page := make([]byte, c.PageSize)
 				// n ≡ 0 mod 3 puts an overflow separator at the LAST
 				// slot (i%3==2 at i=n-1), covering the sentinel
-				// arithmetic segbSlot(c, page, i+1) at the boundary.
+				// arithmetic segbSlotAt(page, dirBase, i+1) at the boundary.
 				ss := seps(6 + trial*3)
 				n := b.Build(c, page, ss, 1)
 				if n != len(ss) {
@@ -557,12 +557,15 @@ func TestAppendChildrenAndHasMarkedSeps(t *testing.T) {
 					if got := bc.br.Build(cfg, page, seps, 77); got != n {
 						t.Fatalf("%s sw=%d n=%d mark=%d: Build=%d", bc.name, sw, n, markIdx, got)
 					}
-					if got, want := HasMarkedSeps(cfg, page), markIdx >= 0; got != want {
-						t.Fatalf("%s sw=%d n=%d mark=%d: HasMarkedSeps=%v, want %v", bc.name, sw, n, markIdx, got, want)
+					wantKids := make([]UnitID, 1+len(seps))
+					wantKids[0] = 77
+					for i, s := range seps {
+						wantKids[i+1] = s.Ptr
 					}
-					var wantKids []UnitID
-					if err := bc.br.Children(cfg, page, func(id UnitID) { wantKids = append(wantKids, id) }); err != nil {
-						t.Fatalf("%s sw=%d n=%d: Children err=%v", bc.name, sw, n, err)
+					got0, gotMarked, err := AppendBranchChildren(cfg, page, nil)
+					if err != nil || gotMarked != (markIdx >= 0) || !slicesEqualUnitID(got0, wantKids) {
+						t.Fatalf("%s sw=%d n=%d mark=%d: AppendBranchChildren=(%v, %v, %v), want (%v, %v, nil)",
+							bc.name, sw, n, markIdx, got0, gotMarked, err, wantKids, markIdx >= 0)
 					}
 					// Empty dst (growth path).
 					got1, err := bc.br.AppendChildren(cfg, page, nil)
@@ -595,11 +598,11 @@ func TestAppendChildrenAndHasMarkedSeps(t *testing.T) {
 				t.Fatalf("%s foreign AppendChildren=(%v, %v)", bc.name, gotForeign, err)
 			}
 
-			// Short page & excessive count: HasMarkedSeps returns true conservatively; AppendChildren fails preserving dst.
+			// Short page & excessive count: AppendBranchChildren reports hasMarked=true conservatively and preserves dst; AppendChildren fails preserving dst.
 			short := make([]byte, cfg.PageSize-1)
 			short[0] = bc.br.Type()
-			if !HasMarkedSeps(cfg, short) {
-				t.Fatalf("%s HasMarkedSeps(short)=false, want conservative true", bc.name)
+			if gotShortB, markedShort, err := AppendBranchChildren(cfg, short, seed); !errors.Is(err, ErrStructure) || !markedShort || !slicesEqualUnitID(gotShortB, seed) {
+				t.Fatalf("%s AppendBranchChildren(short)=(%v, %v, %v), want (%v, true, ErrStructure)", bc.name, gotShortB, markedShort, err, seed)
 			}
 			if gotShort, err := bc.br.AppendChildren(cfg, short, seed); !errors.Is(err, ErrStructure) || !slicesEqualUnitID(gotShort, seed) {
 				t.Fatalf("%s short AppendChildren=(%v, %v)", bc.name, gotShort, err)
@@ -607,34 +610,34 @@ func TestAppendChildrenAndHasMarkedSeps(t *testing.T) {
 			hugeCnt := make([]byte, cfg.PageSize)
 			hugeCnt[0] = bc.br.Type()
 			le.PutUint16(hugeCnt[2:4], 0x7fff)
-			if !HasMarkedSeps(cfg, hugeCnt) {
-				t.Fatalf("%s HasMarkedSeps(hugeCnt)=false, want conservative true", bc.name)
+			if gotHugeB, markedHuge, err := AppendBranchChildren(cfg, hugeCnt, seed); !errors.Is(err, ErrStructure) || !markedHuge || !slicesEqualUnitID(gotHugeB, seed) {
+				t.Fatalf("%s AppendBranchChildren(hugeCnt)=(%v, %v, %v), want (%v, true, ErrStructure)", bc.name, gotHugeB, markedHuge, err, seed)
 			}
 			if gotHuge, err := bc.br.AppendChildren(cfg, hugeCnt, seed); !errors.Is(err, ErrStructure) || !slicesEqualUnitID(gotHuge, seed) {
 				t.Fatalf("%s hugeCnt AppendChildren=(%v, %v)", bc.name, gotHuge, err)
 			}
 			if bc.br.Type() != PageBranchPlain {
 				// Malformed 0x04/0x05 layout headers (n==1 with p>0, marked sentinel, DataEnd mismatch)
-				// must also return conservative true from HasMarkedSeps.
+				// must also return conservative hasMarked=true and ErrStructure from AppendBranchChildren.
 				onePage := make([]byte, cfg.PageSize)
 				if bc.br.Build(cfg, onePage, []Sep{{Key: []byte("k1"), Ptr: 10}}, 5) != 1 {
 					t.Fatalf("%s Build 1 sep failed", bc.name)
 				}
 				badP := bytes.Clone(onePage)
 				putPagePrefix(badP, 2)
-				if !HasMarkedSeps(cfg, badP) {
-					t.Fatalf("%s HasMarkedSeps(n=1,p=2)=false, want conservative true", bc.name)
+				if gotBadP, markedBadP, err := AppendBranchChildren(cfg, badP, seed); !errors.Is(err, ErrStructure) || !markedBadP || !slicesEqualUnitID(gotBadP, seed) {
+					t.Fatalf("%s AppendBranchChildren(n=1,p=2)=(%v, %v, %v), want (%v, true, ErrStructure)", bc.name, gotBadP, markedBadP, err, seed)
 				}
 				badDE := bytes.Clone(onePage)
 				le.PutUint16(badDE[6:8], uint16(pageDataEnd(badDE)+1))
-				if !HasMarkedSeps(cfg, badDE) {
-					t.Fatalf("%s HasMarkedSeps(badDataEnd)=false, want conservative true", bc.name)
+				if gotBadDE, markedBadDE, err := AppendBranchChildren(cfg, badDE, seed); !errors.Is(err, ErrStructure) || !markedBadDE || !slicesEqualUnitID(gotBadDE, seed) {
+					t.Fatalf("%s AppendBranchChildren(badDataEnd)=(%v, %v, %v), want (%v, true, ErrStructure)", bc.name, gotBadDE, markedBadDE, err, seed)
 				}
 				badSent := bytes.Clone(onePage)
 				dBase := segbPageDirBase(cfg, badSent)
 				le.PutUint16(badSent[dBase+2:], le.Uint16(badSent[dBase+2:])|ovfMark)
-				if !HasMarkedSeps(cfg, badSent) {
-					t.Fatalf("%s HasMarkedSeps(markedSentinel)=false, want conservative true", bc.name)
+				if gotBadSent, markedBadSent, err := AppendBranchChildren(cfg, badSent, seed); !errors.Is(err, ErrStructure) || !markedBadSent || !slicesEqualUnitID(gotBadSent, seed) {
+					t.Fatalf("%s AppendBranchChildren(markedSentinel)=(%v, %v, %v), want (%v, true, ErrStructure)", bc.name, gotBadSent, markedBadSent, err, seed)
 				}
 				if gotSent, err := bc.br.AppendChildren(cfg, badSent, seed); !errors.Is(err, ErrStructure) || !slicesEqualUnitID(gotSent, seed) {
 					t.Fatalf("%s badSent AppendChildren=(%v, %v)", bc.name, gotSent, err)
@@ -663,8 +666,10 @@ func TestAppendChildrenAndHasMarkedSeps(t *testing.T) {
 			t.Fatalf("BranchPlain corrupt cell AppendChildren(spare)=(%v, %v), want (%v, errPlainCell)", gotBadSpare, err, seed)
 		}
 
-		if HasMarkedSeps(cfg, nil) || HasMarkedSeps(cfg, []byte{PageLeafSegregated}) || HasMarkedSeps(cfg, []byte{PageBufferSidecar}) {
-			t.Fatal("HasMarkedSeps returned true for non-branch page")
+		for _, nonBr := range [][]byte{nil, {PageLeafSegregated}, {PageBufferSidecar}} {
+			if out, marked, err := AppendBranchChildren(cfg, nonBr, seed); err != nil || marked || !slicesEqualUnitID(out, seed) {
+				t.Fatalf("AppendBranchChildren(non-branch %x)=(%v, %v, %v), want (%v, false, nil)", nonBr, out, marked, err, seed)
+			}
 		}
 	}
 }
@@ -1324,14 +1329,13 @@ func TestAppendBranchChildrenAndRunSeekParity(t *testing.T) {
 				t.Fatalf("type %#x set %d: Build failed", b.Type(), setIdx)
 			}
 
-			// 1. AppendBranchChildren exact parity with AppendChildren + HasMarkedSeps.
+			// 1. AppendBranchChildren exact parity with AppendChildren and marked-separator reporting.
 			prefix := []UnitID{9001, 9002}
 			wantKids, wantErr := b.AppendChildren(cfg, page, append([]UnitID(nil), prefix...))
 			gotKids, gotMarked, gotErr := AppendBranchChildren(cfg, page, append([]UnitID(nil), prefix...))
-			wantMarked := HasMarkedSeps(cfg, page)
-			if gotErr != wantErr || gotMarked != wantMarked || !slices.Equal(gotKids, wantKids) || gotMarked != isOvf {
+			if gotErr != wantErr || gotMarked != isOvf || !slices.Equal(gotKids, wantKids) {
 				t.Fatalf("type %#x set %d AppendBranchChildren=(%v, %v, %v), want (%v, %v, %v)",
-					b.Type(), setIdx, gotKids, gotMarked, gotErr, wantKids, wantMarked, wantErr)
+					b.Type(), setIdx, gotKids, gotMarked, gotErr, wantKids, isOvf, wantErr)
 			}
 		}
 	}
@@ -1437,11 +1441,11 @@ func TestAppendBranchChildrenAndRunSeekParity(t *testing.T) {
 			for wantIdx < count && bytes.Compare(msgs[wantIdx].Key, sp) < 0 {
 				wantIdx++
 			}
-			if lb, err := bb.BufferLowerBound(cfg, bPage, count, sp, nil); err != nil || lb != wantIdx {
-				t.Fatalf("count=%d probe=%q BufferLowerBound=(%d, %v), want (%d, nil)", count, sp, lb, err, wantIdx)
+			if lb, _, _, err := bb.BufferSeek(cfg, bPage, count, sp, nil, nil, nil); err != nil || lb != wantIdx {
+				t.Fatalf("count=%d probe=%q BufferSeek(nil)=(%d, %v), want (%d, nil)", count, sp, lb, err, wantIdx)
 			}
-			if lb, err := SidecarLowerBound(cfg, sPage, count, sp, nil); err != nil || lb != wantIdx {
-				t.Fatalf("count=%d probe=%q SidecarLowerBound=(%d, %v), want (%d, nil)", count, sp, lb, err, wantIdx)
+			if lb, _, _, err := SidecarSeek(cfg, sPage, count, sp, nil, nil, nil); err != nil || lb != wantIdx {
+				t.Fatalf("count=%d probe=%q SidecarSeek(nil)=(%d, %v), want (%d, nil)", count, sp, lb, err, wantIdx)
 			}
 			for _, isSide := range []bool{false, true} {
 				var idx int

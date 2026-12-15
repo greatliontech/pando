@@ -802,7 +802,7 @@ func TestTreeBoundaryAndGateTable(t *testing.T) {
 				t.Fatalf("Get on overflow head with Reserved[2]!=0 got %v, want ErrCorrupt+ErrStructure", err)
 			}
 			wtMaint := NewWriter(ocfg, lc.leaf, lc.branch, wt.Root(), mp, nil)
-			_, _, merr := wtMaint.Relocate(1, 8, func(int, int, int) bool { return true })
+			_, _, merr := wtMaint.RelocateRange(1, ^node.UnitID(0), 8, func(int, int, int) bool { return true }, nil)
 			if !errors.Is(merr, ErrCorrupt) || !errors.Is(merr, node.ErrStructure) {
 				t.Fatalf("Relocate on overflow head with Reserved[2]!=0 got %v, want ErrCorrupt+ErrStructure", merr)
 			}

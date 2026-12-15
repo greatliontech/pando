@@ -276,13 +276,6 @@ func EncodeMetaSlot(dst []byte, slotIdx int, m Meta, c *Cipher) error {
 	return nil
 }
 
-// SlotEnvelopeValid reports whether src carries a format-version-3 meta slot
-// with a valid outer XXH3-64 envelope digest.
-func SlotEnvelopeValid(src []byte) bool {
-	ok, _ := checkSlotEnvelope(src)
-	return ok
-}
-
 func checkSlotEnvelope(src []byte) (valid, encrypted bool) {
 	if ClassifyMeta(src) != FormatVersion || len(src) < SlotSize {
 		return false, false
@@ -453,14 +446,6 @@ func RecoverSlots(slotA, slotB []byte, cipher *Cipher) (m Meta, activeSlot int, 
 		return Meta{}, 0, false, err
 	}
 	return m, activeSlot, okA && okB, nil
-}
-
-// RecoverWithCipher recovers the newest valid meta slot using an already
-// initialized store Cipher (nil for unencrypted stores), avoiding per-read
-// key derivation and master-key retention on open handles.
-func RecoverWithCipher(slotA, slotB []byte, c *Cipher) (Meta, int, error) {
-	m, slot, _, err := RecoverSlots(slotA, slotB, c)
-	return m, slot, err
 }
 
 func recoverUnencryptedChecked(slotA, slotB []byte, okA, okB bool) (Meta, int, error) {

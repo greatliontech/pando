@@ -4,13 +4,11 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/binary"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"math/bits"
 	"os"
-	"path/filepath"
 	"runtime"
 	"structs"
 	"sync"
@@ -176,16 +174,6 @@ func coordFileSize(maxReaders int) int64 {
 
 func coordLockPath(storePath string) string {
 	return storePath + ".lock"
-}
-
-func coordReadersDirPath(storePath string, nonce uint64) string {
-	dir, base := filepath.Split(storePath)
-	if len(base) > 180 {
-		base = base[:180]
-	}
-	var b [8]byte
-	binary.LittleEndian.PutUint64(b[:], nonce)
-	return filepath.Join(dir, "."+base+".readers-"+hex.EncodeToString(b[:]))
 }
 
 func parseCoordHeader(raw []byte, fileSize int64) (coordHeader, bool) {
@@ -971,22 +959,12 @@ func (c *Coordinator) Close() error {
 	return retErr
 }
 
-// AcquireWriter acquires both the in-process writer semaphore and the
-// cross-process exclusive writer lock on <path>.lock, polling every
-// RetryInterval when contended and honoring ctx and closeCh cancellation.
-// The returned release closure holds an active operation reference until
-// invoked so Close waits for the writer grant to finish before unmapping.
-func (c *Coordinator) AcquireWriter(ctx context.Context, closeCh <-chan struct{}) (func(), error) {
-	if err := c.AcquireWriterDirect(ctx, closeCh); err != nil {
-		return nil, err
-	}
-	return c.makeWriterRelease(), nil
-}
-
 // AcquireWriterDirect acquires both the in-process writer semaphore and the
-// cross-process exclusive writer lock on <path>.lock without allocating a
-// release closure. Callers must pair a nil-error return with a single call to
-// ReleaseWriter.
+// cross-process exclusive writer lock on <path>.lock, polling with bounded
+// RetryInterval backoff when contended, honoring ctx and closeCh cancellation,
+// and holding an active operation reference until ReleaseWriter is called so
+// Close waits for the writer grant to finish before unmapping. Callers must
+// pair a nil-error return with a single call to ReleaseWriter.
 func (c *Coordinator) AcquireWriterDirect(ctx context.Context, closeCh <-chan struct{}) error {
 	if !c.enterOp() {
 		return ErrCoordinatorClosed
@@ -1059,13 +1037,6 @@ func (c *Coordinator) ReleaseWriter() {
 	_ = unlockCoordWriter(c.lockFile)
 	c.writerSem <- struct{}{}
 	c.exitOp()
-}
-
-func (c *Coordinator) makeWriterRelease() func() {
-	var once sync.Once
-	return func() {
-		once.Do(c.ReleaseWriter)
-	}
 }
 
 func (c *Coordinator) claimLocalSlotInRange(from, limit int) int {
@@ -1344,13 +1315,9 @@ func (c *Coordinator) ShrinkSeq() uint32 {
 	return atomic.LoadUint32(&c.header().ShrinkSeq)
 }
 
-// ReadStabilizedSize brackets statSize with the ShrinkSeq seqlock, healing an
+// readStabilizedSizeWithSeq brackets statSize with the ShrinkSeq seqlock,
+// returning the stabilized size and observed even ShrinkSeq while healing an
 // odd ShrinkSeq left behind if a previous writer process crashed mid-shrink.
-func (c *Coordinator) ReadStabilizedSize(statSize func() (int64, error)) (int64, error) {
-	sz, _, err := c.readStabilizedSizeWithSeq(statSize)
-	return sz, err
-}
-
 func (c *Coordinator) readStabilizedSizeWithSeq(statSize func() (int64, error)) (int64, uint32, error) {
 	if !c.enterOp() {
 		return 0, 0, ErrCoordinatorClosed

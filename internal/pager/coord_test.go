@@ -299,46 +299,39 @@ func TestCoordinatorReaderSlotsWriterContentionShrinkAndWaitCommit(t *testing.T)
 		t.Fatal("unlocked crashed slots remained dirty after ActiveReaders")
 	}
 
-	// 3. Simulate crashed writer leaving odd ShrinkSeq: ReadStabilizedSize heals it.
+	// 3. Simulate crashed writer leaving odd ShrinkSeq: readStabilizedSizeWithSeq heals it.
 	atomic.StoreUint32(&cA.header().ShrinkSeq, 3)
-	sz, err := cB.ReadStabilizedSize(func() (int64, error) { return 16384, nil })
+	sz, _, err := cB.readStabilizedSizeWithSeq(func() (int64, error) { return 16384, nil })
 	if err != nil || sz != 16384 {
-		t.Fatalf("ReadStabilizedSize over crashed odd ShrinkSeq = (%d, %v), want (16384, nil)", sz, err)
+		t.Fatalf("readStabilizedSizeWithSeq over crashed odd ShrinkSeq = (%d, %v), want (16384, nil)", sz, err)
 	}
 	if atomic.LoadUint32(&cA.header().ShrinkSeq)&1 != 0 {
 		t.Fatal("ShrinkSeq remained odd after crash heal")
 	}
 
 	// 4. Writer mutual exclusion + ctx cancellation + handoff.
-	relA, err := cA.AcquireWriter(context.Background(), nil)
-	if err != nil {
+	if err := cA.AcquireWriterDirect(context.Background(), nil); err != nil {
 		t.Fatal(err)
 	}
 	ctxShort, cancel := context.WithTimeout(context.Background(), 18*time.Millisecond)
 	defer cancel()
-	if _, err := cB.AcquireWriter(ctxShort, nil); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("contended AcquireWriter = %v, want DeadlineExceeded", err)
+	if err := cB.AcquireWriterDirect(ctxShort, nil); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("contended AcquireWriterDirect = %v, want DeadlineExceeded", err)
 	}
 
-	type writerOutcome struct {
-		rel func()
-		err error
-	}
 	enteringB := make(chan struct{})
-	acquiredB := make(chan writerOutcome, 1)
+	acquiredB := make(chan error, 1)
 	go func() {
 		close(enteringB)
-		rel, werr := cB.AcquireWriter(context.Background(), nil)
-		acquiredB <- writerOutcome{rel: rel, err: werr}
+		acquiredB <- cB.AcquireWriterDirect(context.Background(), nil)
 	}()
 	<-enteringB
 	runtime.Gosched()
-	relA()
-	outB := <-acquiredB
-	if outB.err != nil {
-		t.Fatalf("AcquireWriter after release: %v", outB.err)
+	cA.ReleaseWriter()
+	if errB := <-acquiredB; errB != nil {
+		t.Fatalf("AcquireWriterDirect after release: %v", errB)
 	}
-	outB.rel()
+	cB.ReleaseWriter()
 
 	// 5. WaitCommit immediate path, Dekker wakeup across handles, ctx cancel, and closeCh wake.
 	cA.PublishCommit(25)
@@ -511,15 +504,14 @@ func TestPropCoordinatorSlotTableAndCommits(t *testing.T) {
 				h.owner.ReleaseReaderSlot(h.idx)
 				held = append(held[:pick], held[pick+1:]...)
 			case 2: // writer commit
-				rel, err := c1.AcquireWriter(context.Background(), nil)
-				if err != nil {
+				if err := c1.AcquireWriterDirect(context.Background(), nil); err != nil {
 					t.Fatal(err)
 				}
 				curSeq++
 				c1.BeginShrink()
 				c1.EndShrink()
 				c1.PublishCommit(curSeq)
-				rel()
+				c1.ReleaseWriter()
 				if got := c2.CommittedSeq(); got != curSeq {
 					t.Fatalf("c2 CommittedSeq = %d, want %d", got, curSeq)
 				}
@@ -642,8 +634,8 @@ func FuzzCoordinatorUntrustedLockFile(f *testing.F) {
 		if pins := c.ActiveReaders(nil, 10); len(pins) != 0 {
 			t.Fatalf("ActiveReaders returned unlocked fuzz pins: %+v", pins)
 		}
-		if sz, err := c.ReadStabilizedSize(func() (int64, error) { return 8192, nil }); err != nil || sz != 8192 {
-			t.Fatalf("ReadStabilizedSize = (%d, %v), want (8192, nil)", sz, err)
+		if sz, _, err := c.readStabilizedSizeWithSeq(func() (int64, error) { return 8192, nil }); err != nil || sz != 8192 {
+			t.Fatalf("readStabilizedSizeWithSeq = (%d, %v), want (8192, nil)", sz, err)
 		}
 		slot, err := c.AcquireReaderSlot()
 		if err != nil {
@@ -683,8 +675,8 @@ func TestCoordinatorConcurrentCloseMisalignedHeaderAndOddShrink(t *testing.T) {
 		t.Fatal("parseCoordHeader accepted zero ReadersDirNonce")
 	}
 
-	// 2. AcquireWriter and writer release both heal an odd ShrinkSeq so calling
-	// ReadStabilizedSize while holding the writer grant never self-deadlocks.
+	// 2. AcquireWriterDirect and ReleaseWriter both heal an odd ShrinkSeq so calling
+	// readStabilizedSizeWithSeq while holding the writer grant never self-deadlocks.
 	dir := t.TempDir()
 	storePath := filepath.Join(dir, "heal.pando")
 	c, err := OpenCoordinator(storePath, id1, CoordinatorOptions{MaxReaders: 4, RetryInterval: 2 * time.Millisecond}, func() (uint64, error) {
@@ -695,20 +687,19 @@ func TestCoordinatorConcurrentCloseMisalignedHeaderAndOddShrink(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = c.Close() })
 	atomic.StoreUint32(&c.header().ShrinkSeq, 9) // crashed previous writer
-	rel, err := c.AcquireWriter(context.Background(), nil)
-	if err != nil {
+	if err := c.AcquireWriterDirect(context.Background(), nil); err != nil {
 		t.Fatal(err)
 	}
-	if sz, err := c.ReadStabilizedSize(func() (int64, error) { return 4096, nil }); err != nil || sz != 4096 {
-		rel()
-		t.Fatalf("ReadStabilizedSize under writer grant = (%d, %v), want (4096, nil)", sz, err)
+	if sz, _, err := c.readStabilizedSizeWithSeq(func() (int64, error) { return 4096, nil }); err != nil || sz != 4096 {
+		c.ReleaseWriter()
+		t.Fatalf("readStabilizedSizeWithSeq under writer grant = (%d, %v), want (4096, nil)", sz, err)
 	}
 	c.BeginShrink()
 	if atomic.LoadUint32(&c.header().ShrinkSeq)&1 == 0 {
-		rel()
+		c.ReleaseWriter()
 		t.Fatal("BeginShrink did not mark ShrinkSeq odd")
 	}
-	rel() // release heals odd ShrinkSeq even if caller errored before EndShrink
+	c.ReleaseWriter() // release heals odd ShrinkSeq even if caller errored before EndShrink
 	if atomic.LoadUint32(&c.header().ShrinkSeq)&1 != 0 {
 		t.Fatal("writer release did not heal odd ShrinkSeq")
 	}
@@ -785,19 +776,18 @@ func TestCoordinatorConcurrentCloseMisalignedHeaderAndOddShrink(t *testing.T) {
 					}
 				case 1:
 					for i := 0; i < 6; i++ {
-						rel, err := rc.AcquireWriter(context.Background(), nil)
-						if err == nil {
+						if err := rc.AcquireWriterDirect(context.Background(), nil); err == nil {
 							rc.BeginShrink()
 							rc.EndShrink()
 							rc.PublishCommit(uint64(2 + i))
-							rel()
+							rc.ReleaseWriter()
 						}
 					}
 				case 2:
 					ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 					_, _ = rc.WaitCommit(ctx, nil, 999999, nil, func() (uint64, error) { return 1, nil })
 					cancel()
-					_, _ = rc.ReadStabilizedSize(func() (int64, error) { return 4096, nil })
+					_, _, _ = rc.readStabilizedSizeWithSeq(func() (int64, error) { return 4096, nil })
 					_ = rc.ReapStaleReaders()
 				}
 			}(g)
@@ -1064,7 +1054,7 @@ func TestCoordinatorMaxAllowedReadersScale(t *testing.T) {
 // FuzzCoordinatorLiveSharedMemoryCorruption mutates MAP_SHARED coordHeader
 // fields (HighSlot, ShrinkSeq, CommittedSeq, Waiters, FutexSeq) and a peer
 // handle's OS-locked coordSlot (odd Gen, extreme Seq/Root/PID) while invoking
-// ActiveReaders, ReapStaleReaders, ReadStabilizedSize, PublishCommit,
+// ActiveReaders, ReapStaleReaders, readStabilizedSizeWithSeq, PublishCommit,
 // WakeWaiters, and short-timeout WaitCommit.
 func FuzzCoordinatorLiveSharedMemoryCorruption(f *testing.F) {
 	f.Add(uint32(999999), uint32(1), uint64(^uint64(0)), uint64(1), uint64(0), uint64(1), byte(0x01))
@@ -1145,10 +1135,10 @@ func FuzzCoordinatorLiveSharedMemoryCorruption(f *testing.F) {
 			t.Fatalf("ReapStaleReaders reaped %d live OS-locked slots", n)
 		}
 
-		// 3. ReadStabilizedSize must heal any odd ShrinkSeq when no writer lock is held.
-		sz, err := cVictim.ReadStabilizedSize(func() (int64, error) { return 8192, nil })
+		// 3. readStabilizedSizeWithSeq must heal any odd ShrinkSeq when no writer lock is held.
+		sz, _, err := cVictim.readStabilizedSizeWithSeq(func() (int64, error) { return 8192, nil })
 		if err != nil || sz != 8192 {
-			t.Fatalf("ReadStabilizedSize = (%d, %v), want (8192, nil)", sz, err)
+			t.Fatalf("readStabilizedSizeWithSeq = (%d, %v), want (8192, nil)", sz, err)
 		}
 
 		// 4. PublishCommit, WakeWaiters, and short-timeout WaitCommit must never panic or hang.
@@ -1640,11 +1630,8 @@ func TestCrossProcessPagerCommitWithoutSyncWritesValidAdoptedSlot(t *testing.T) 
 			if err := peer.readSlotsFast(&rawA, &rawB); err != nil {
 				t.Fatalf("readSlotsFast: %v", err)
 			}
-			if !file.SlotEnvelopeValid(rawA[:]) {
-				t.Fatal("Slot A envelope destroyed by direct Commit without SyncFromDiskForWrite")
-			}
-			if !file.SlotEnvelopeValid(rawB[:]) {
-				t.Fatal("Slot B envelope invalid after Commit")
+			if m, slot, bothValid, err := file.RecoverSlots(rawA[:], rawB[:], peer.cipher); err != nil || !bothValid || slot != 1 || m.Seq != 2 {
+				t.Fatalf("RecoverSlots after Commit = (seq=%d, slot=%d, bothValid=%v, err=%v), want (2, 1, true, nil)", m.Seq, slot, bothValid, err)
 			}
 
 			var pA, pB [file.EncryptedSlotSize]byte

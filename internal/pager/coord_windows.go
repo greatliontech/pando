@@ -224,6 +224,7 @@ func (c *Coordinator) initPlatform(uint64, bool) error {
 }
 
 func (c *Coordinator) closePlatform() {
+	c.plat = coordPlatform{}
 	if c.readerFile != nil {
 		_ = windows.UnlockFileEx(windows.Handle(c.readerFile.Fd()), 0, 1, 0, coordAliveOverlapped())
 	}

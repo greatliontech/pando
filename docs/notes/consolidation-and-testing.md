@@ -51,7 +51,7 @@ Every duplicate walker, superseded wrapper, test-only helper living in productio
 5. **Root `pando` benchmark loop hygiene (`bench_test.go`, `clone_test.go`, `encryption_bench_test.go`):**
    - Convert the five benchmark arms that call `b.StopTimer()` / `b.StartTimer()` (`BenchmarkBulkLoad`, `BenchmarkMaintenance` drop arm, `BenchmarkCloneTo`, `BenchmarkEncryptedViewGet/cold-tree-scan`, and `BenchmarkEncryptedScrubAndCloneTo/clone`) from `for b.Loop()` to `for i := 0; i < b.N; i++`.
 6. **Whole-repo dead-symbol and binding-pin verification:**
-   - Refresh `.stipulator` `shape_hash` pins via `stipulator pin` + `stipulator verify --no-test` whenever bound implementation or test witness bodies change, and verify zero unused functions, types, or fields across `./...` via `golangci-lint run --disable-all -E unused ./...`.
+   - Refresh `.stipulator` `shape_hash` pins via `stipulator pin` + `stipulator verify --no-test` whenever bound implementation or test witness bodies change, and verify zero unused functions, types, or fields across `./...` via `golangci-lint run --default=none -E unused ./...`.
 
 ---
 
@@ -121,7 +121,7 @@ Corruption and cross-epoch isolation in COW B+trees are enforced at **visit and 
 
 Before retiring `docs/notes/consolidation-and-testing.md` and `docs/plans/plan.md`:
 
-- [ ] Every item in Section 2 (production consolidation) verified absent on disk, `.stipulator` pins refreshed via `stipulator pin` + `stipulator verify --no-test`, and `golangci-lint run --disable-all -E unused ./...` clean.
+- [ ] Every item in Section 2 (production consolidation) verified absent on disk, `.stipulator` pins refreshed via `stipulator pin` + `stipulator verify --no-test`, and `golangci-lint run --default=none -E unused ./...` clean.
 - [ ] Every item in Section 3 (per-package test-harness and micro-file consolidation) verified on disk (`0` remaining wrapper pagers/counting readers in `internal/tree`; `pwriteOrderVFS`/`slicesClone`/`xxh3Sum` removed in `internal/pager`; shared helpers centralized in `fixture_test.go`; single-concern micro-test files folded; zero `StopTimer`/`StartTimer`/`ResetTimer`/`time.Now` inside `for b.Loop()`; `//gofresh:pure` and `const` error-sentinel rules intact).
 - [ ] Every test suite and `gomutant ephemeral` probe in Section 4 passing (`-rapid.checks=500`, targeted fuzz bursts, `godst` `ExploreTest`).
 - [ ] Five-round four-release `benchstat` qualification (`v0.1.3`..`v0.2.0`), `pprof` CPU/alloc hotspot audit, and `pew` baseline refresh (`pew status` reporting `0` stale and `0` unverifiable) completed under `mlock quiet` with all scratch binaries and profile blobs cleaned up.

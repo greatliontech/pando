@@ -225,8 +225,8 @@ func BenchmarkUnitDefragTargets(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
-		if ws := p.DefragTargets(64, 4); len(ws) != 4 {
-			b.Fatalf("DefragTargets len = %d, want 4", len(ws))
+		if ws := p.DefragTargetsScratch(64, 4); len(ws) != 4 {
+			b.Fatalf("DefragTargetsScratch len = %d, want 4", len(ws))
 		}
 	}
 	b.StopTimer()

@@ -1675,12 +1675,13 @@ func TestSweepRefusesAStructurallyRottenRoot(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		add := func(first node.UnitID, units int) {
+		add := func(first node.UnitID, units int) error {
 			for i := 0; i < units; i++ {
 				footprint = append(footprint, first+node.UnitID(i))
 			}
+			return nil
 		}
-		return tr.t.ReachRecords(func(id node.UnitID, units int) error { add(id, units); return nil }, add, nil, nil)
+		return tr.t.ReachDedupContext(nil, add, add, nil, nil, nil)
 	}); err != nil {
 		t.Fatal(err)
 	}

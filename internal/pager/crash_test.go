@@ -407,16 +407,6 @@ func (v *memVFS) corrupt(off int64) {
 	v.volatile[off] ^= 0xff
 }
 
-// reset zeroes the written range for harness reuse (benchmarks).
-func (v *memVFS) reset() {
-	clear(v.durable[:v.hi])
-	clear(v.volatile[:v.hi])
-	clear(v.dirty)
-	v.closed, v.openRanges = nil, nil
-	v.openWins = 0
-	v.hi, v.size, v.ops, v.crashed = 0, 0, 0, false
-}
-
 // reboot returns a fresh VFS over the durable image — what a crash and
 // restart would find. The volatile (page-cache) layer is discarded.
 func (v *memVFS) reboot() *memVFS {

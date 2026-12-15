@@ -696,13 +696,6 @@ func runAppendStagedKey(b []byte, lo, hi, cnt, used, rank int, op byte, stagedKe
 	le.PutUint16(b[hi-2:], uint16(used+5+kl+vl))
 }
 
-// runAppend inserts m at its sorted rank (after equal keys). False:
-// no room or malformed run.
-func runAppend(b []byte, lo, hi int, m Msg) bool {
-	_, fitted, valid := runAppendChecked(b, lo, hi, m)
-	return fitted && valid
-}
-
 // runFits reports whether m fits a run of cnt messages and used bytes
 // over [lo, hi): its bytes after the used ones, its table entry, and
 // the four trailer bytes, without the two regions meeting.
@@ -1002,17 +995,11 @@ func (l BranchBuffered) BufferRead(c *Config, page []byte, key []byte) (Msg, boo
 	return m, found, nil
 }
 
-// BufferLowerBound finds the first in-page buffered message at or above
-// key (n if none), verifying the cursor's saved count and checking each
-// probe with check when non-nil.
-func (l BranchBuffered) BufferLowerBound(c *Config, page []byte, n int, key []byte, check func(Msg) error) (int, error) {
-	idx, _, _, err := l.BufferSeek(c, page, n, key, check, nil, nil)
-	return idx, err
-}
-
-// BufferSeek is BufferLowerBound additionally writing the already-decoded and
-// check-validated messages immediately preceding (idx-1 when hasPrev) and at
-// (idx when hasCur) the lower-bound split into non-nil prevOut/curOut on success.
+// BufferSeek finds the first in-page buffered message at or above key (n if
+// none), verifying the cursor's saved count, checking each probe with check
+// when non-nil, and writing the already-decoded and check-validated messages
+// immediately preceding (idx-1 when hasPrev) and at (idx when hasCur) the
+// lower-bound split into non-nil prevOut/curOut on success.
 func (l BranchBuffered) BufferSeek(c *Config, page []byte, n int, key []byte, check func(Msg) error, prevOut, curOut *Msg) (idx int, hasPrev, hasCur bool, err error) {
 	if !owns(page, l.Type()) {
 		return 0, false, false, errBufRun
@@ -1287,17 +1274,11 @@ func SidecarAt(c *Config, side []byte, i int) (Msg, error) {
 	return m, nil
 }
 
-// SidecarLowerBound finds the first message at or above key (n if
-// none), verifying the cursor's saved count and checking each probe
-// with check when non-nil.
-func SidecarLowerBound(c *Config, side []byte, n int, key []byte, check func(Msg) error) (int, error) {
-	idx, _, _, err := SidecarSeek(c, side, n, key, check, nil, nil)
-	return idx, err
-}
-
-// SidecarSeek is SidecarLowerBound additionally writing the already-decoded and
-// check-validated messages immediately preceding (idx-1 when hasPrev) and at
-// (idx when hasCur) the lower-bound split into non-nil prevOut/curOut on success.
+// SidecarSeek finds the first sidecar buffered message at or above key (n if
+// none), verifying the cursor's saved count, checking each probe with check
+// when non-nil, and writing the already-decoded and check-validated messages
+// immediately preceding (idx-1 when hasPrev) and at (idx when hasCur) the
+// lower-bound split into non-nil prevOut/curOut on success.
 func SidecarSeek(c *Config, side []byte, n int, key []byte, check func(Msg) error, prevOut, curOut *Msg) (idx int, hasPrev, hasCur bool, err error) {
 	lo, hi, ok, err := sidecarRun(c, side)
 	if err != nil {

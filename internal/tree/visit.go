@@ -91,7 +91,7 @@ type visitFuncs struct {
 	// everything or nothing.
 	judge bool
 	// validate runs full layout structural validation (Validate /
-	// ValidateSidecar) on every accepted node and sidecar frame — the
+	// ValidateSidecarMessages) on every accepted node and sidecar frame — the
 	// scrub walk's structural check even when page checksums are off.
 	validate bool
 	// ctx, when non-nil and cancelable, aborts the walk promptly on
@@ -191,6 +191,12 @@ func (t *Tree) onVisitReadSidecar(sid node.UnitID, sb []byte) bool {
 	f := t.visitSideFuncs
 	if f.verdict != nil {
 		if verr := f.verdict(sid, sb); verr != nil {
+			if f.ctx != nil {
+				if cerr := f.ctx.Err(); cerr != nil {
+					t.visitSideErr = cerr
+					return false
+				}
+			}
 			if f.failFast {
 				t.visitSideErr = verr
 			}
@@ -308,6 +314,11 @@ func (t *Tree) visitRec(id node.UnitID, depth, jSlot int, f *visitFuncs, parentQ
 		verr := f.verdict(id, b)
 		t.justVerified = prevJV
 		if verr != nil {
+			if f.ctx != nil {
+				if cerr := f.ctx.Err(); cerr != nil {
+					return 0, cerr
+				}
+			}
 			if depth == 0 {
 				return 0, fmt.Errorf("%w: page %d: %w", ErrRootRejected, id, verr)
 			}

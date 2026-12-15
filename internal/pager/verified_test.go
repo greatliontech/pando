@@ -887,7 +887,7 @@ func TestDirtyExactFrameBoundsAndSlabCoalescing(t *testing.T) {
 
 func TestFrameVerifiedWidthClassesCrossGeometryAndPartialReuse(t *testing.T) {
 	// 1. Direct frameVerified unit checks: presize only fv[0], non-power-of-two widths
-	// are no-ops, clearUnit(0) clamps cleanly without uint64 underflow, and clearUnit(pid)
+	// are no-ops, clearRange(0, 1) clamps cleanly without uint64 underflow, and clearRange(pid, 1)
 	// invalidates every wider class frame [h, h+(1<<cls)) covering pid without touching neighbours.
 	var fv frameVerified
 	fv.presize(1024)
@@ -911,13 +911,13 @@ func TestFrameVerifiedWidthClassesCrossGeometryAndPartialReuse(t *testing.T) {
 		fv.set(1, w)
 		fv.set(20, w)
 	}
-	fv.clearUnit(0)
+	fv.clearRange(0, 1)
 	for _, w := range []int{1, 2, 4, 8, 16} {
 		if fv.has(0, w) {
-			t.Fatalf("clearUnit(0) left has(0, %d) == true", w)
+			t.Fatalf("clearRange(0, 1) left has(0, %d) == true", w)
 		}
 		if !fv.has(1, w) || !fv.has(20, w) {
-			t.Fatalf("clearUnit(0) disturbed disjoint frame at width %d", w)
+			t.Fatalf("clearRange(0, 1) disturbed disjoint frame at width %d", w)
 		}
 	}
 	// Interior unit pid == 35 belongs to [20, 36) at width 16 (20 + 15 == 35),
@@ -927,12 +927,12 @@ func TestFrameVerifiedWidthClassesCrossGeometryAndPartialReuse(t *testing.T) {
 	fv.set(36, 16)
 	fv.set(34, 2)
 	fv.set(33, 2)
-	fv.clearUnit(35)
+	fv.clearRange(35, 1)
 	if fv.has(20, 16) || fv.has(34, 2) {
-		t.Fatalf("clearUnit(35) failed to clear straddling frames: has(20,16)=%v has(34,2)=%v", fv.has(20, 16), fv.has(34, 2))
+		t.Fatalf("clearRange(35, 1) failed to clear straddling frames: has(20,16)=%v has(34,2)=%v", fv.has(20, 16), fv.has(34, 2))
 	}
 	if !fv.has(19, 16) || !fv.has(36, 16) || !fv.has(33, 2) {
-		t.Fatalf("clearUnit(35) cleared non-overlapping frames: (19,16)=%v (36,16)=%v (33,2)=%v",
+		t.Fatalf("clearRange(35, 1) cleared non-overlapping frames: (19,16)=%v (36,16)=%v (33,2)=%v",
 			fv.has(19, 16), fv.has(36, 16), fv.has(33, 2))
 	}
 	fv.reset()
@@ -1052,7 +1052,7 @@ func TestFrameVerifiedWidthClassesCrossGeometryAndPartialReuse(t *testing.T) {
 func TestExtentVerifiedAndPlainCacheMultiUnitStraddleInvalidation(t *testing.T) {
 	// 1. Direct extentVerified boundary matrix: totalUnits <= 0 ignored, 1-unit vs
 	// 2..16-unit (spans only) vs >= 17-unit (spans + large), span width replacement,
-	// clearUnit(0/1) low-address bounds, ^UnitID(0) wraparound safety, and reset().
+	// clearRange(0/1, 1) low-address bounds, ^UnitID(0) wraparound safety, and reset().
 	var ev extentVerified
 	for _, bad := range []int{-3, 0} {
 		ev.set(10, bad)
@@ -1063,14 +1063,14 @@ func TestExtentVerifiedAndPlainCacheMultiUnitStraddleInvalidation(t *testing.T) 
 	// Low-address underflow check at pid == 0 and pid == 1.
 	ev.set(0, 2)
 	ev.set(2, 1)
-	ev.clearUnit(1)
+	ev.clearRange(1, 1)
 	if ev.has(0) || len(ev.spans) != 0 || !ev.has(2) {
-		t.Fatalf("clearUnit(1) on [0,2) + [2,3): has(0)=%v spans=%v has(2)=%v", ev.has(0), ev.spans, ev.has(2))
+		t.Fatalf("clearRange(1, 1) on [0,2) + [2,3): has(0)=%v spans=%v has(2)=%v", ev.has(0), ev.spans, ev.has(2))
 	}
 	ev.set(0, 3)
-	ev.clearUnit(0)
+	ev.clearRange(0, 1)
 	if ev.has(0) || len(ev.spans) != 0 || !ev.has(2) {
-		t.Fatalf("clearUnit(0) left state: has(0)=%v spans=%v has(2)=%v", ev.has(0), ev.spans, ev.has(2))
+		t.Fatalf("clearRange(0, 1) left state: has(0)=%v spans=%v has(2)=%v", ev.has(0), ev.spans, ev.has(2))
 	}
 
 	// Replacement 20 -> 4 -> 1 cleans up ev.large and ev.spans.
@@ -1088,27 +1088,27 @@ func TestExtentVerifiedAndPlainCacheMultiUnitStraddleInvalidation(t *testing.T) 
 	}
 
 	// Exact 16-unit boundary [10, 26) (spans only) and 17-unit boundary [40, 57) (spans + large),
-	// near-head clearUnit(62) on 20-unit [60, 80) removing from both spans and large,
-	// cross-chunk extent [65530, 65550) cleared via chunk-1 follower 65549, and clearUnit(^UnitID(0)).
+	// near-head clearRange(62, 1) on 20-unit [60, 80) removing from both spans and large,
+	// cross-chunk extent [65530, 65550) cleared via chunk-1 follower 65549, and clearRange(^UnitID(0), 1).
 	ev.set(10, 16)
 	ev.set(40, 17)
 	ev.set(60, 20)
 	seamHead := node.UnitID(65530)
 	ev.set(seamHead, 20)
 
-	ev.clearUnit(26)              // first unit past [10, 26)
-	ev.clearUnit(57)              // first unit past [40, 57)
-	ev.clearUnit(65550)           // first unit past [65530, 65550)
-	ev.clearUnit(^node.UnitID(0)) // out-of-range clearUnit safe no-op
+	ev.clearRange(26, 1)              // first unit past [10, 26)
+	ev.clearRange(57, 1)              // first unit past [40, 57)
+	ev.clearRange(65550, 1)           // first unit past [65530, 65550)
+	ev.clearRange(^node.UnitID(0), 1) // out-of-range clearRange safe no-op
 	if !ev.has(10) || !ev.has(40) || !ev.has(seamHead) {
-		t.Fatalf("past-end clearUnit disturbed spans: 10=%v 40=%v seam=%v", ev.has(10), ev.has(40), ev.has(seamHead))
+		t.Fatalf("past-end clearRange disturbed spans: 10=%v 40=%v seam=%v", ev.has(10), ev.has(40), ev.has(seamHead))
 	}
-	ev.clearUnit(25)    // last unit of [10, 26)
-	ev.clearUnit(56)    // last unit of [40, 57)
-	ev.clearUnit(62)    // within 15 units of [60, 80) -> must clear both spans[60] and large[60]
-	ev.clearUnit(65549) // chunk-1 follower of chunk-0 head 65530!
+	ev.clearRange(25, 1)    // last unit of [10, 26)
+	ev.clearRange(56, 1)    // last unit of [40, 57)
+	ev.clearRange(62, 1)    // within 15 units of [60, 80) -> must clear both spans[60] and large[60]
+	ev.clearRange(65549, 1) // chunk-1 follower of chunk-0 head 65530!
 	if ev.has(10) || ev.has(40) || ev.has(60) || ev.has(seamHead) || len(ev.spans) != 0 || len(ev.large) != 0 {
-		t.Fatalf("follower clearUnit left residue: 10=%v 40=%v 60=%v seam=%v spans=%v large=%v",
+		t.Fatalf("follower clearRange left residue: 10=%v 40=%v 60=%v seam=%v spans=%v large=%v",
 			ev.has(10), ev.has(40), ev.has(60), ev.has(seamHead), ev.spans, ev.large)
 	}
 	ev.set(100, 18)

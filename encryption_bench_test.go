@@ -88,7 +88,7 @@ func BenchmarkEncryptedViewGet(b *testing.B) {
 	b.Run("cold-tree-scan", func(b *testing.B) {
 		b.ReportAllocs()
 		b.ResetTimer()
-		for b.Loop() {
+		for i := 0; i < b.N; i++ {
 			b.StopTimer()
 			db.p.ClearPlainCache()
 			b.StartTimer()
@@ -245,7 +245,7 @@ func BenchmarkEncryptedScrubAndCloneTo(b *testing.B) {
 		b.ReportAllocs()
 		b.ResetTimer()
 		next := 0
-		for b.Loop() {
+		for i := 0; i < b.N; i++ {
 			if next == len(dstPaths) {
 				b.StopTimer()
 				for _, p := range dstPaths {

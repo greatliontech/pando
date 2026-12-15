@@ -274,8 +274,8 @@ func TestCursorMidWindowPoisonSetRootResetBoundAndEncryptedWalkScrub(t *testing.
 		// 3a. Failed encrypted Relocate walk populates extHeadBuf + extBodyBuf on "0000/ext" before failing on lastLeafID;
 		// SetRoot + failed encrypted Drop walk on the same handle populates jbufs + sbuf before failing on lastLeafID.
 		walkTr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, committedRoot, m, nil)
-		if _, _, reloErr := walkTr.Relocate(0, 1<<30, func(int, int, int) bool { return true }); !errors.Is(reloErr, ErrCorrupt) {
-			t.Fatalf("Relocate over mid-walk tampered leaf = %v, want ErrCorrupt", reloErr)
+		if _, _, reloErr := walkTr.RelocateRange(0, ^node.UnitID(0), 1<<30, func(int, int, int) bool { return true }, nil); !errors.Is(reloErr, ErrCorrupt) {
+			t.Fatalf("RelocateRange over mid-walk tampered leaf = %v, want ErrCorrupt", reloErr)
 		}
 		if !walkTr.encDirty || cap(walkTr.extHeadBuf) == 0 || cap(walkTr.extBodyBuf) == 0 {
 			t.Fatalf("expected Relocate to populate extHeadBuf/extBodyBuf and set encDirty: dirty=%v headCap=%d bodyCap=%d",
@@ -379,51 +379,82 @@ func TestCursorMidWindowPoisonSetRootResetBoundAndEncryptedWalkScrub(t *testing.
 }
 
 func TestVisitContextCancellationStopsBeforeNextPage(t *testing.T) {
-	cfg := node.Config{PageSize: 4096, GroupTarget: 16, Checksums: true}
-	m := newMemPager()
-	tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchPlain{}, 0, m, nil)
-	for i := 0; i < 400; i++ {
-		if err := tr.Put(fmt.Appendf(nil, "k%05d", i), bytes.Repeat([]byte{'v'}, 80)); err != nil {
-			t.Fatal(err)
+	for _, enc := range []bool{false, true} {
+		mode := "checksums"
+		if enc {
+			mode = "encrypted"
 		}
-	}
-	m.commitAll()
-	rd := NewReader(cfg, node.LeafInterleaved{}, node.BranchPlain{}, tr.Root(), m)
+		t.Run(mode, func(t *testing.T) {
+			cfg := node.Config{
+				PageSize:    4096,
+				GroupTarget: 16,
+				Checksums:   !enc,
+				Encrypted:   enc,
+				BufferFence: true,
+				SpillDepth:  2,
+			}
+			m := newMemPager()
+			tr := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, 0, m, nil)
+			// Build a multi-leaf buffered tree and spill messages onto root's 0x07 sidecar
+			// so page visit order is: 1=root branch, 2=linked sidecar, 3..=child leaves!
+			for i := 0; i < 40; i++ {
+				if err := tr.Put(fmt.Appendf(nil, "seed/%04d", i), bytes.Repeat([]byte{'s'}, 200)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for i := 0; i < 120; i++ {
+				if _, has, _ := (node.BranchBuffered{}).Sidecar(&tr.cfg, m.arenaAt(tr.Root())); has {
+					break
+				}
+				if err := tr.Put(fmt.Appendf(nil, "msg/%04d", i), bytes.Repeat([]byte{'m'}, 96)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			m.commitAll()
+			if _, has, serr := (node.BranchBuffered{}).Sidecar(&tr.cfg, m.arenaAt(tr.Root())); serr != nil || !has {
+				t.Fatalf("expected root to carry a linked sidecar: has=%v err=%v", has, serr)
+			}
+			rd := NewReader(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, tr.Root(), m)
 
-	for _, name := range []string{"scrub", "reach"} {
-		t.Run(name, func(t *testing.T) {
-			for _, tc := range []struct {
-				label     string
-				stopAt    int
-				rejectErr error
-			}{
-				{"root-clean", 1, nil},
-				{"leaf-clean", 2, nil},
-				{"leaf-rejected", 2, ErrCorrupt},
-			} {
-				ctx, cancel := context.WithCancel(context.Background())
-				calls := 0
-				pageFn := func(node.UnitID, int) error {
-					calls++
-					if calls == tc.stopAt {
+			for _, name := range []string{"scrub", "reach"} {
+				t.Run(name, func(t *testing.T) {
+					for _, tc := range []struct {
+						label     string
+						stopAt    int
+						rejectErr error
+					}{
+						{"root-clean", 1, nil},
+						{"root-rejected", 1, ErrCorrupt},
+						{"sidecar-clean", 2, nil},
+						{"sidecar-rejected", 2, ErrCorrupt},
+						{"leaf-clean", 3, nil},
+						{"leaf-rejected", 3, ErrCorrupt},
+					} {
+						ctx, cancel := context.WithCancel(context.Background())
+						calls := 0
+						pageFn := func(node.UnitID, int) error {
+							calls++
+							if calls == tc.stopAt {
+								cancel()
+								return tc.rejectErr
+							}
+							return nil
+						}
+						var err error
+						if name == "scrub" {
+							err = rd.ScrubRecordsContext(ctx, pageFn, func(node.UnitID, int) {}, nil, nil)
+						} else {
+							err = rd.ReachDedupContext(ctx, pageFn, func(node.UnitID, int) error { return nil }, nil, nil, nil)
+						}
 						cancel()
-						return tc.rejectErr
+						if !errors.Is(err, context.Canceled) || errors.Is(err, ErrCorrupt) || errors.Is(err, ErrRootRejected) {
+							t.Fatalf("%s(%s) = %v, want raw context.Canceled", name, tc.label, err)
+						}
+						if calls != tc.stopAt {
+							t.Fatalf("%s(%s) visited %d pages after cancel, want %d", name, tc.label, calls, tc.stopAt)
+						}
 					}
-					return nil
-				}
-				var err error
-				if name == "scrub" {
-					err = rd.ScrubRecordsContext(ctx, pageFn, func(node.UnitID, int) {}, nil, nil)
-				} else {
-					err = rd.ReachRecordsContext(ctx, pageFn, func(node.UnitID, int) {}, nil, nil)
-				}
-				cancel()
-				if !errors.Is(err, context.Canceled) || errors.Is(err, ErrCorrupt) || errors.Is(err, ErrRootRejected) {
-					t.Fatalf("%s(%s) = %v, want raw context.Canceled", name, tc.label, err)
-				}
-				if calls != tc.stopAt {
-					t.Fatalf("%s(%s) visited %d pages after cancel, want %d", name, tc.label, calls, tc.stopAt)
-				}
+				})
 			}
 		})
 	}
@@ -861,7 +892,7 @@ func TestDelPlainFastPathBatchEpochReachDirtyScrubAndEndpoints(t *testing.T) {
 				rd.reachPage != nil, len(rd.visitKids), len(rd.walkIDs))
 		}
 
-		// Re-entrant encrypted ScrubRecords (exercising judgedPage LIFO jSlot and judgedSidecar LIFO sbufTop)
+		// Re-entrant encrypted ScrubRecordsContext (exercising judgedPage LIFO jSlot and judgedSidecar LIFO sbufTop)
 		// across a height-3+ encrypted buffered tree with a >= 2-hop sidecar chain, KeyExt, and ValExt.
 		encWalkCfg := node.Config{PageSize: 4096, GroupTarget: 8, Encrypted: true, SpillDepth: 3}
 		mEncWalk := newMemPager()
@@ -893,7 +924,8 @@ func TestDelPlainFastPathBatchEpochReachDirtyScrubAndEndpoints(t *testing.T) {
 		mEncWalk.commitAll()
 		rdEncWalk := NewReader(encWalkCfg, node.LeafInterleaved{}, node.BranchBuffered{}, trEncWalk.Root(), mEncWalk)
 		var wantEncPages, wantEncRuns []reachSpan
-		if err := rdEncWalk.ScrubRecords(
+		if err := rdEncWalk.ScrubRecordsContext(
+			nil,
 			func(id node.UnitID, u int) error { wantEncPages = append(wantEncPages, reachSpan{id, u}); return nil },
 			func(id node.UnitID, u int) { wantEncRuns = append(wantEncRuns, reachSpan{id, u}) },
 			nil, nil,
@@ -901,22 +933,24 @@ func TestDelPlainFastPathBatchEpochReachDirtyScrubAndEndpoints(t *testing.T) {
 			t.Fatal(err)
 		}
 		if len(wantEncPages) < 10 || len(wantEncRuns) < 2 {
-			t.Fatalf("encrypted ScrubRecords unexpected counts: got (%d,%d)", len(wantEncPages), len(wantEncRuns))
+			t.Fatalf("encrypted ScrubRecordsContext unexpected counts: got (%d,%d)", len(wantEncPages), len(wantEncRuns))
 		}
 		for triggerAt := 1; triggerAt <= min(len(wantEncPages), 12); triggerAt++ {
 			var outerP, outerR, innerP, innerR []reachSpan
 			step := 0
-			if err := rdEncWalk.ScrubRecords(
+			if err := rdEncWalk.ScrubRecordsContext(
+				nil,
 				func(id node.UnitID, u int) error {
 					step++
 					outerP = append(outerP, reachSpan{id, u})
 					if step == triggerAt {
-						if err := rdEncWalk.ScrubRecords(
+						if err := rdEncWalk.ScrubRecordsContext(
+							nil,
 							func(iid node.UnitID, iu int) error { innerP = append(innerP, reachSpan{iid, iu}); return nil },
 							func(iid node.UnitID, iu int) { innerR = append(innerR, reachSpan{iid, iu}) },
 							nil, nil,
 						); err != nil {
-							t.Fatalf("inner encrypted ScrubRecords at ordinal %d failed: %v", triggerAt, err)
+							t.Fatalf("inner encrypted ScrubRecordsContext at ordinal %d failed: %v", triggerAt, err)
 						}
 					}
 					return nil
@@ -924,15 +958,15 @@ func TestDelPlainFastPathBatchEpochReachDirtyScrubAndEndpoints(t *testing.T) {
 				func(id node.UnitID, u int) { outerR = append(outerR, reachSpan{id, u}) },
 				nil, nil,
 			); err != nil {
-				t.Fatalf("outer encrypted ScrubRecords at ordinal %d failed: %v", triggerAt, err)
+				t.Fatalf("outer encrypted ScrubRecordsContext at ordinal %d failed: %v", triggerAt, err)
 			}
 			if !slices.Equal(outerP, wantEncPages) || !slices.Equal(outerR, wantEncRuns) ||
 				!slices.Equal(innerP, wantEncPages) || !slices.Equal(innerR, wantEncRuns) {
-				t.Fatalf("reentrant encrypted ScrubRecords at ordinal %d diverged: outerP=%d innerP=%d wantP=%d",
+				t.Fatalf("reentrant encrypted ScrubRecordsContext at ordinal %d diverged: outerP=%d innerP=%d wantP=%d",
 					triggerAt, len(outerP), len(innerP), len(wantEncPages))
 			}
 			if rdEncWalk.jbufTop != 0 || rdEncWalk.sbufTop != 0 {
-				t.Fatalf("encrypted ScrubRecords leaked scratch tops: jbufTop=%d sbufTop=%d", rdEncWalk.jbufTop, rdEncWalk.sbufTop)
+				t.Fatalf("encrypted ScrubRecordsContext leaked scratch tops: jbufTop=%d sbufTop=%d", rdEncWalk.jbufTop, rdEncWalk.sbufTop)
 			}
 		}
 

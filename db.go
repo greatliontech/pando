@@ -711,8 +711,8 @@ func pinSnapHint(committed *atomic.Pointer[pager.Snap], hint int) (*pager.Snap, 
 const closeGateStripes = 32
 
 type closeGateStripe struct {
-	mu  sync.RWMutex
-	pad [64]byte
+	mu sync.RWMutex
+	_  [64]byte // pad to a cache line: stripes must not share one
 }
 
 // stripedCloseGate shards the database's read-held closure gate across

@@ -3,6 +3,8 @@
 package pager
 
 import (
+	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"os"
 	"path/filepath"
@@ -17,6 +19,16 @@ type coordPlatform struct {
 	aliveFile  *os.File
 	slotMu     sync.Mutex
 	slotFiles  []*os.File
+}
+
+func coordReadersDirPath(storePath string, nonce uint64) string {
+	dir, base := filepath.Split(storePath)
+	if len(base) > 180 {
+		base = base[:180]
+	}
+	var b [8]byte
+	binary.LittleEndian.PutUint64(b[:], nonce)
+	return filepath.Join(dir, "."+base+".readers-"+hex.EncodeToString(b[:]))
 }
 
 func tryLockCoordWriter(f *os.File) error {

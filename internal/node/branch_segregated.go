@@ -20,8 +20,7 @@ type BranchSegregated struct{}
 
 func (BranchSegregated) Type() byte { return PageBranchSegBase }
 
-func segbDirBase(c *Config, n int) int  { return branchStart(c) + head4Size*n }
-func segbHeapBase(c *Config, n int) int { return branchStart(c) + head4Size*n + 2*(n+1) }
+func segbDirBase(c *Config, n int) int { return branchStart(c) + head4Size*n }
 
 func segbPageDirBase(c *Config, page []byte) int {
 	if pageType(page) == PageBranchSegBuffer {
@@ -39,20 +38,16 @@ const (
 	errSegbIndex  StructError = "type 0x4 page: separator index past the directory"
 )
 
-// segbDir bounds a segregated-family page before anything is read
+// segbDirAt bounds a segregated-family page before anything is read
 // through its directory: the separator count n, the prefix length p
-// (the prefix occupies [ce-p, ce)), the heap base hb, the heap's
-// extent heapEnd (the unmarked sentinel slot, heap-relative), the
-// pointer array's base ptrBase (the array occupies [ptrBase, ce-p))
-// and the content end. The directory must end at or below the pointer
-// array, the heap must fit between them, and DataEnd must equal the
-// heap's end; ok=false otherwise, the layout verdict named by the
-// caller. Each slot i <= n is then in-page by construction; a span's
-// own order is segbReadSpan's to check.
-func segbDir(c *Config, page []byte) (n, p, dirBase, hb, heapEnd, ptrBase, ce int, ok bool) {
-	return segbDirAt(c, page, head4Size)
-}
-
+// (the prefix occupies [ce-p, ce)), the directory base dirBase, the heap
+// base hb, the heap's extent heapEnd (the unmarked sentinel slot,
+// heap-relative), the pointer array's base ptrBase (the array occupies
+// [ptrBase, ce-p)) and the content end. The directory must end at or below
+// the pointer array, the heap must fit between them, and DataEnd must equal
+// the heap's end; ok=false otherwise, the layout verdict named by the
+// caller. Each slot i <= n is then in-page by construction; a span's own
+// order is segbReadSpan's to check.
 func segbDirAt(c *Config, page []byte, headStride int) (n, p, dirBase, hb, heapEnd, ptrBase, ce int, ok bool) {
 	if len(page) < c.PageSize {
 		return 0, 0, 0, 0, 0, 0, 0, false
@@ -274,11 +269,6 @@ func segbBuildInto(c *Config, page []byte, ps []Sep, p0 UnitID, typ byte, headSt
 func segbSlotAt(page []byte, dirBase, i int) (off int, ovf bool) {
 	raw := int(le.Uint16(page[dirBase+2*i:]))
 	return raw &^ ovfMark, raw&ovfMark != 0
-}
-
-// segbSlot reads directory slot i using page's layout and current separator count.
-func segbSlot(c *Config, page []byte, i int) (off int, ovf bool) {
-	return segbSlotAt(page, segbPageDirBase(c, page), i)
 }
 
 // segbHasMarked reports whether any resident separator is an overflow

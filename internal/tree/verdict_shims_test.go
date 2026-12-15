@@ -13,21 +13,6 @@ func must(err error) {
 	}
 }
 
-func search(l Leaf, c *node.Config, page []byte, key []byte, kb *[]byte, tc node.TailCompare) ([]byte, *node.ExtentRef, bool) {
-	v, ve, hasVE, ok, err := l.Search(c, page, key, kb, tc)
-	must(err)
-	if hasVE {
-		return v, &ve, ok
-	}
-	return v, nil, ok
-}
-
-func del(l Leaf, c *node.Config, page []byte, sc *node.Scratch, key []byte, tc node.TailCompare) ([]node.ExtentRef, bool) {
-	freed, ok, err := l.Delete(c, page, sc, key, tc)
-	must(err)
-	return freed, ok
-}
-
 func decodeAll(l Leaf, c *node.Config, page []byte, kb *[]byte, sink func(k, v []byte, ke *node.KeyExtentRef, ve *node.ExtentRef)) {
 	must(l.DecodeAll(c, page, kb, sink))
 }
@@ -78,7 +63,7 @@ func resetBuffer(l BufferedBranch, c *node.Config, page []byte) (node.UnitID, bo
 	return id, ok
 }
 
-func setSidecar(l BufferedBranch, c *node.Config, page []byte, side []byte, id node.UnitID) bool {
+func setSidecar(l node.BranchBuffered, c *node.Config, page []byte, side []byte, id node.UnitID) bool {
 	ok, err := l.SetSidecar(c, page, side, id)
 	must(err)
 	return ok

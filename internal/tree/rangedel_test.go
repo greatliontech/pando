@@ -1700,7 +1700,7 @@ func TestReachDedupDifferentialProperty(t *testing.T) {
 		var allFrameHeads []node.UnitID
 		for _, root := range roots {
 			rtr := NewReader(cfg, lf, br, root, mp)
-			err := rtr.ReachRecordsContext(
+			err := rtr.ScrubRecordsContext(
 				nil,
 				func(head node.UnitID, units int) error {
 					oracleFrameVisits++
@@ -1721,7 +1721,7 @@ func TestReachDedupDifferentialProperty(t *testing.T) {
 				nil,
 			)
 			if err != nil {
-				rt.Fatalf("oracle ReachRecordsContext: %v", err)
+				rt.Fatalf("oracle ScrubRecordsContext: %v", err)
 			}
 		}
 

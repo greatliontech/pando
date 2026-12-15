@@ -103,7 +103,7 @@ func TestPagerWriteImageMaintReachLeakAndDefragPrimitives(t *testing.T) {
 	if p.CircuitExclusionCount() != 1 {
 		t.Fatalf("CircuitExclusionCount = %d, want 1", p.CircuitExclusionCount())
 	}
-	_ = p.DefragTargets(4, 2)
+	_ = p.DefragTargetsScratch(4, 2)
 	_ = p.DefragTargetsScratch(4, 2)
 	_ = p.DefragTargetsScratch(4, 0)
 	p.SetCircuitExclusions(nil)

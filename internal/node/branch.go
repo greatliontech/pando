@@ -59,7 +59,6 @@ type branch interface {
 	InsertSep(c *Config, page []byte, s Sep, tc TailCompare) (bool, error)
 	RemapSepExtents(c *Config, page []byte, remap func(UnitID) (UnitID, bool)) (int, error)
 	SepExtentRefs(c *Config, page []byte, keyExt func(KeyExtentRef)) error
-	Children(c *Config, page []byte, f func(UnitID)) error
 	AppendChildren(c *Config, page []byte, dst []UnitID) ([]UnitID, error)
 }
 

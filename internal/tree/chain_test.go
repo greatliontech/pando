@@ -138,7 +138,7 @@ func TestFirstSpillLinkBoundary(t *testing.T) {
 			}
 			before, next := bytes.Clone(page), mp.next
 			tr := NewWriter(cfg, ll, bl, root, mp, nil)
-			ok, err := tr.spill(root, page, incoming)
+			ok, _, err := tr.spillAdopt(root, page, incoming)
 			if err != nil || ok != (shrink == 8) {
 				t.Fatalf("spill=%v, err=%v", ok, err)
 			}
@@ -197,7 +197,7 @@ func TestSpillCommittedHead(t *testing.T) {
 				t.Fatal(err)
 			}
 			next := mp.next
-			ok, err := tr.spill(id, buf, incoming)
+			ok, _, err := tr.spillAdopt(id, buf, incoming)
 			if err != nil || ok != (tc.name != "drain") || !bytes.Equal(side, old) {
 				t.Fatalf("spill=%v err=%v committed head changed=%v", ok, err, !bytes.Equal(side, old))
 			}
@@ -384,7 +384,7 @@ func TestSidecarOverlapsBranch(t *testing.T) {
 	tail := storage[node.UnitSize:]
 	tail[0] = node.PageBufferSidecar
 	clear(tail[len(tail)-4:])
-	if err := node.ValidateSidecar(&cfg, tail); err != nil {
+	if err := node.ValidateSidecarMessages(&cfg, tail, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := bl.Validate(&cfg, page); err != nil {
@@ -411,7 +411,7 @@ func copyRun(v runView) ([]node.Msg, error) {
 }
 
 func (t *Tree) collectAllMsgs(id node.UnitID, buf []byte) ([]node.Msg, error) {
-	v, err := t.bufferedRun(id, buf)
+	v, err := t.bufferedRunInto(id, buf, nil)
 	if err != nil {
 		return nil, err
 	}

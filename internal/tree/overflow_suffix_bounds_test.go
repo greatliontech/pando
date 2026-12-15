@@ -82,7 +82,7 @@ func assertAllLeavesExactSuffixBounds(t *testing.T, tr *Tree, w int) (leaves int
 			}
 		case tr.branch.Type():
 			if tr.bb != nil {
-				run, err := tr.bufferedRun(id, b)
+				run, err := tr.bufferedRunInto(id, b, nil)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -792,7 +792,7 @@ func TestShadowValidationRefusesMalformedHeadersAndBufferedFence(t *testing.T) {
 		}
 
 		// Rot sidecar reserved header bytes side[1..11] -> Get, drain Put, Drop,
-		// Reach, ReachRecords, and multi-unit checkChainOwner all reject before
+		// Reach, ScrubRecordsContext, and multi-unit checkChainOwner all reject before
 		// trusting SidecarNext!
 		cleanSide := bytes.Clone(m.Unit(sid))
 		for idx := 1; idx < 12; idx++ {
@@ -811,7 +811,8 @@ func TestShadowValidationRefusesMalformedHeadersAndBufferedFence(t *testing.T) {
 				t.Fatalf("side[%d]: Reach accepted malformed sidecar header: %v", idx, err)
 			}
 			var badIDs []node.UnitID
-			if err := rdSide.ReachRecords(
+			if err := rdSide.ScrubRecordsContext(
+				nil,
 				func(node.UnitID, int) error { return nil },
 				func(node.UnitID, int) {},
 				func(node.UnitID, []byte) {},
@@ -822,10 +823,10 @@ func TestShadowValidationRefusesMalformedHeadersAndBufferedFence(t *testing.T) {
 					return true
 				},
 			); err != nil {
-				t.Fatalf("side[%d]: ReachRecords unexpected fatal err: %v", idx, err)
+				t.Fatalf("side[%d]: ScrubRecordsContext unexpected fatal err: %v", idx, err)
 			}
 			if len(badIDs) != 1 || badIDs[0] != sid {
-				t.Fatalf("side[%d]: ReachRecords reported %v, want [%d]", idx, badIDs, sid)
+				t.Fatalf("side[%d]: ScrubRecordsContext reported %v, want [%d]", idx, badIDs, sid)
 			}
 
 			wDrop := NewWriter(cfg, node.LeafSegregated{}, node.BranchBuffered{}, spilledRoot, m, nil)

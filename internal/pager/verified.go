@@ -191,10 +191,6 @@ func (fv *frameVerified) clearRange(first node.UnitID, n int) {
 	}
 }
 
-func (fv *frameVerified) clearUnit(pid node.UnitID) {
-	fv.clearRange(pid, 1)
-}
-
 // extentVerified tracks committed unencrypted overflow-extent run digest
 // verification by head unit ID while remembering multi-unit extent spans so
 // reallocating any follower unit clears its head's verified bit. Hot-path
@@ -294,10 +290,6 @@ func (ev *extentVerified) clearRange(first node.UnitID, n int) {
 	ev.mu.Lock()
 	ev.clearRangeLocked(first, n)
 	ev.mu.Unlock()
-}
-
-func (ev *extentVerified) clearUnit(pid node.UnitID) {
-	ev.clearRange(pid, 1)
 }
 
 func (ev *extentVerified) reset() {

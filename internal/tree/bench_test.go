@@ -1302,7 +1302,7 @@ func BenchmarkBufferedFlushAndDelete(b *testing.B) {
 	}
 }
 
-// BenchmarkScrubRecords measures ScrubRecords structural validation across
+// BenchmarkScrubRecords measures ScrubRecordsContext structural validation across
 // plain, suffix, overflow-extent, and BranchBuffered trees.
 //
 //gofresh:pure
@@ -1325,7 +1325,7 @@ func BenchmarkScrubRecords(b *testing.B) {
 		b.ResetTimer()
 		for b.Loop() {
 			pages, runs, leaves = 0, 0, 0
-			if err := rd.ScrubRecords(onPage, onRun, onLeaf, nil); err != nil {
+			if err := rd.ScrubRecordsContext(nil, onPage, onRun, onLeaf, nil); err != nil {
 				b.Fatal(err)
 			}
 			if pages == 0 || leaves == 0 || (wantRuns && runs == 0) {

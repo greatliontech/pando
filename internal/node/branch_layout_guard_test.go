@@ -532,12 +532,12 @@ func TestSegregatedPrefixAndGateReturns(t *testing.T) {
 	}
 }
 
-// TestShortSliceGuardsNeverPanic verifies that Validate, ValidateSidecar,
+// TestShortSliceGuardsNeverPanic verifies that Validate, ValidateSidecarMessages,
 // Leaf.{Insert,Delete,Search,DecodeAll,SeekGroup,DecodeGroup,VersionRunEnd},
-// Branch.{InsertSep,DescendIdx,SepAt,DecodeAll,Children,SepExtentRefs,RemapSepExtents,SetChild},
+// Branch.{InsertSep,DescendIdx,SepAt,DecodeAll,AppendChildren,SepExtentRefs,RemapSepExtents,SetChild},
 // LeafGroupCounts, MergedEntries, MergedSeps, MergedRun, and all buffered and
 // sidecar helpers handle short or empty byte slices (0 .. PageSize-1) without
-// slice-bounds panics, returning ErrStructure on Validate / ValidateSidecar and
+// slice-bounds panics, returning ErrStructure on Validate / ValidateSidecarMessages and
 // panicking cleanly on SetChild.
 func TestShortSliceGuardsNeverPanic(t *testing.T) {
 	cfg := testConfig(0)
@@ -589,7 +589,7 @@ func TestShortSliceGuardsNeverPanic(t *testing.T) {
 						{"plain.Validate", func(p []byte) error { return plain.Validate(cfg, p) }},
 						{"segr.Validate", func(p []byte) error { return segr.Validate(cfg, p) }},
 						{"buf.Validate", func(p []byte) error { return buf.Validate(cfg, p) }},
-						{"ValidateSidecar", func(p []byte) error { return ValidateSidecar(cfg, p) }},
+						{"ValidateSidecarMessages", func(p []byte) error { return ValidateSidecarMessages(cfg, p, nil) }},
 					} {
 						if err := v.fn(mk()); !errors.Is(err, ErrStructure) {
 							t.Fatalf("len=%d typ=%#x fl=%#x %s = %v, want ErrStructure", n, typ, fl, v.name, err)
@@ -631,9 +631,9 @@ func TestShortSliceGuardsNeverPanic(t *testing.T) {
 					_, _ = segr.SepAt(cfg, p, 0, &kb)
 					_ = plain.DecodeAll(cfg, p, &kb, func(Sep) {})
 					_ = segr.DecodeAll(cfg, p, &kb, func(Sep) {})
-					_ = plain.Children(cfg, p, func(UnitID) {})
-					_ = segr.Children(cfg, p, func(UnitID) {})
-					_ = buf.Children(cfg, p, func(UnitID) {})
+					_, _ = plain.AppendChildren(cfg, p, nil)
+					_, _ = segr.AppendChildren(cfg, p, nil)
+					_, _ = buf.AppendChildren(cfg, p, nil)
 					_ = ivl.ExtentRefs(cfg, p, func(KeyExtentRef) {}, func(ExtentRef) {})
 					_ = segLeaf.ExtentRefs(cfg, p, func(KeyExtentRef) {}, func(ExtentRef) {})
 					_, _ = ivl.RemapExtents(cfg, p, func(UnitID) (UnitID, bool) { return 0, false })

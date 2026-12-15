@@ -10,6 +10,26 @@ import (
 	"github.com/zeebo/xxh3"
 )
 
+// boundRegion extracts key's bound region — the suffix's leading
+// min(W, 8) bytes, left-aligned and zero-padded to 8 bytes — into dst.
+// ok is false when the key carries no suffix.
+func boundRegion(c *Config, key []byte, dst *[boundLen]byte) (ok bool) {
+	w := c.SuffixWidth
+	if w == 0 || len(key) < w {
+		return false
+	}
+	*dst = [boundLen]byte{}
+	copy(dst[:], key[len(key)-w:])
+	return true
+}
+
+// segVregEnd is the end of the value region: the RestartMeta base.
+func segVregEnd(c *Config, p []byte) int {
+	ce := c.contentEnd()
+	pref := int(le.Uint16(p[ce-segPrefixLenSize:]))
+	return ce - segPrefixLenSize - pref - segRestartEntrySize*pageRestarts(p)
+}
+
 // TestLeafRoundTrip pins every layout against the oracle: what Build
 // consumed, DecodeAll returns verbatim and in order; every consumed key
 // Searches to its value; mutated and out-of-range keys miss. Runs at both
@@ -250,7 +270,7 @@ func auditLeaf(t *testing.T, cfg *Config, l leaf, page []byte, model []Entry, op
 		kl := int(le.Uint16(page[off+1:]))
 		switch l.(type) {
 		case LeafSegregated:
-			if got, want := getHead4(page[segHeads+head4Size*j:]), head4(page[off+5:off+5+kl]); got != want {
+			if got, want := getHead4At(page[segHeads:], j), head4(page[off+5:off+5+kl]); got != want {
 				t.Fatalf("op %d: RestartHeads[%d] = %#08x, want %#08x (p=%d)", op, j, got, want, segPref)
 			}
 			end = off + 5 + kl
@@ -518,8 +538,8 @@ func TestLeafGoldenEncoding(t *testing.T) {
 		if segRestartOff(page, lim, 0) != off || segRestartCnt(page, lim, 0) != 2 {
 			t.Fatalf("RestartMeta[0] wrong")
 		}
-		if getHead4(page[headsBase:]) != head4([]byte("apple")) || getHead4(page[headsBase+4:]) != head4([]byte("banana")) {
-			t.Fatalf("RestartHeads wrong: %#08x %#08x", getHead4(page[headsBase:]), getHead4(page[headsBase+4:]))
+		if getHead4At(page[headsBase:], 0) != head4([]byte("apple")) || getHead4At(page[headsBase:], 1) != head4([]byte("banana")) {
+			t.Fatalf("RestartHeads wrong: %#08x %#08x", getHead4At(page[headsBase:], 0), getHead4At(page[headsBase:], 1))
 		}
 	})
 
@@ -550,9 +570,9 @@ func TestLeafGoldenEncoding(t *testing.T) {
 		if le.Uint16(page[d+1:]) != 1 || le.Uint16(page[d+3:]) != 1 || page[d+7] != 'b' {
 			t.Fatalf("delta 1 wrong: s=%d u=%d b=%q", le.Uint16(page[d+1:]), le.Uint16(page[d+3:]), page[d+7])
 		}
-		if getHead4(page[headsBase:]) != head4([]byte("aa")) || getHead4(page[headsBase+4:]) != head4([]byte("zz")) {
+		if getHead4At(page[headsBase:], 0) != head4([]byte("aa")) || getHead4At(page[headsBase:], 1) != head4([]byte("zz")) {
 			t.Fatalf("RestartHeads = (%#08x, %#08x), want (%#08x, %#08x)",
-				getHead4(page[headsBase:]), getHead4(page[headsBase+4:]),
+				getHead4At(page[headsBase:], 0), getHead4At(page[headsBase:], 1),
 				head4([]byte("aa")), head4([]byte("zz")))
 		}
 		if err := l.Validate(cfg, page); err != nil {
@@ -686,7 +706,7 @@ func TestRestartTableGolden(t *testing.T) {
 				}
 				if isSeg {
 					kl := int(le.Uint16(page[off+1:]))
-					if got, want := getHead4(page[segHeads+4*j:]), head4(page[off+5:off+5+kl]); got != want {
+					if got, want := getHead4At(page[segHeads:], j), head4(page[off+5:off+5+kl]); got != want {
 						t.Fatalf("RestartHeads[%d] = %#08x, want %#08x", j, got, want)
 					}
 				}

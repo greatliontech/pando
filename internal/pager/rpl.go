@@ -151,15 +151,11 @@ func (p *Pager) rplCap() int {
 	return body / rplEntrySize
 }
 
-// decodeRPLSeg parses a segment page. Malformed pages (short buffer,
+// decodeRPLSegInto parses a segment page. Malformed pages (short buffer,
 // failed authentication/digest, wrong type, non-zero reserved bytes,
 // impossible count, meta-region prev/first, overflow, or out-of-order
 // entries) return an error wrapping node.ErrCorrupt: recovery callers
 // quarantine.
-func (p *Pager) decodeRPLSeg(id node.UnitID, raw []byte) (rplSeg, error) {
-	return p.decodeRPLSegInto(id, raw, nil)
-}
-
 func (p *Pager) decodeRPLSegInto(id node.UnitID, raw []byte, allocEntries func(int) []rplEntry) (rplSeg, error) {
 	if len(raw) < UnitSize {
 		return rplSeg{}, fmt.Errorf("%w: rpl segment %d unreadable", node.ErrStructure, id)

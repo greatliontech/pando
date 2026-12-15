@@ -383,8 +383,8 @@ func TestHeaderReservedZeroAndSidecarGuards(t *testing.T) {
 		if !runAppend(base, sidecarRunLo, cfg.contentEnd(), Msg{Op: 1, Key: []byte("k1"), Val: []byte("v1")}) {
 			t.Fatal("runAppend failed")
 		}
-		if err := ValidateSidecar(cfg, base); err != nil {
-			t.Fatalf("baseline ValidateSidecar: %v", err)
+		if err := ValidateSidecarMessages(cfg, base, nil); err != nil {
+			t.Fatalf("baseline ValidateSidecarMessages: %v", err)
 		}
 
 		branchPage := make([]byte, cfg.PageSize)
@@ -407,8 +407,8 @@ func TestHeaderReservedZeroAndSidecarGuards(t *testing.T) {
 				if SidecarHeaderOK(rot) {
 					t.Fatalf("side[%d]=%#x: SidecarHeaderOK returned true", idx, rot[idx])
 				}
-				if err := ValidateSidecar(cfg, rot); !errors.Is(err, ErrStructure) {
-					t.Fatalf("side[%d]=%#x: ValidateSidecar got %v, want ErrStructure", idx, rot[idx], err)
+				if err := ValidateSidecarMessages(cfg, rot, nil); !errors.Is(err, ErrStructure) {
+					t.Fatalf("side[%d]=%#x: ValidateSidecarMessages(nil) got %v, want ErrStructure", idx, rot[idx], err)
 				}
 				if err := ValidateSidecarMessages(cfg, rot, func(Msg) error { return nil }); !errors.Is(err, ErrStructure) {
 					t.Fatalf("side[%d]=%#x: ValidateSidecarMessages got %v, want ErrStructure", idx, rot[idx], err)
@@ -419,8 +419,8 @@ func TestHeaderReservedZeroAndSidecarGuards(t *testing.T) {
 				if _, err := SidecarAt(cfg, rot, 0); !errors.Is(err, ErrStructure) {
 					t.Fatalf("side[%d]=%#x: SidecarAt got %v, want ErrStructure", idx, rot[idx], err)
 				}
-				if _, err := SidecarLowerBound(cfg, rot, 1, []byte("k1"), nil); !errors.Is(err, ErrStructure) {
-					t.Fatalf("side[%d]=%#x: SidecarLowerBound got %v, want ErrStructure", idx, rot[idx], err)
+				if _, _, _, err := SidecarSeek(cfg, rot, 1, []byte("k1"), nil, nil, nil); !errors.Is(err, ErrStructure) {
+					t.Fatalf("side[%d]=%#x: SidecarSeek got %v, want ErrStructure", idx, rot[idx], err)
 				}
 				if _, _, err := SidecarRead(cfg, rot, []byte("k1")); !errors.Is(err, ErrStructure) {
 					t.Fatalf("side[%d]=%#x: SidecarRead got %v, want ErrStructure", idx, rot[idx], err)
@@ -682,7 +682,7 @@ func TestBranchBufferedFenceLinkAndSinglePassValidateRun(t *testing.T) {
 		InitSidecar(cfg4, side0)
 		hi4 := cfg4.contentEnd()
 		le.PutUint16(side0[hi4-2:], 1)
-		if err := ValidateSidecar(cfg4, side0); !errors.Is(err, ErrStructure) {
+		if err := ValidateSidecarMessages(cfg4, side0, nil); !errors.Is(err, ErrStructure) {
 			t.Fatalf("cnt==0 used==1 accepted: %v", err)
 		}
 
@@ -710,7 +710,7 @@ func TestBranchBufferedFenceLinkAndSinglePassValidateRun(t *testing.T) {
 		}
 		badUsed1 := bytes.Clone(side1)
 		le.PutUint16(badUsed1[hi4-2:], le.Uint16(badUsed1[hi4-2:])+1)
-		if err := ValidateSidecar(cfg4, badUsed1); !errors.Is(err, ErrStructure) {
+		if err := ValidateSidecarMessages(cfg4, badUsed1, nil); !errors.Is(err, ErrStructure) {
 			t.Fatalf("cnt==1 trailing slack accepted: %v", err)
 		}
 
@@ -1195,8 +1195,8 @@ func TestOverflowKeyCutAndExtentLenGuards(t *testing.T) {
 				if _, err := b.RemapSepExtents(cfg, bytes.Clone(rot), func(id UnitID) (UnitID, bool) { return id + 1, true }); !errors.Is(err, ErrStructure) {
 					t.Fatalf("RemapSepExtents: got %v, want ErrStructure", err)
 				}
-				if err := b.Children(cfg, rot, func(UnitID) {}); !errors.Is(err, ErrStructure) {
-					t.Fatalf("Children: got %v, want ErrStructure", err)
+				if _, err := b.AppendChildren(cfg, rot, nil); !errors.Is(err, ErrStructure) {
+					t.Fatalf("AppendChildren: got %v, want ErrStructure", err)
 				}
 				if _, err := b.InsertSep(cfg, bytes.Clone(rot), Sep{Key: []byte("z"), Ptr: 99}, tc); !errors.Is(err, ErrStructure) {
 					t.Fatalf("InsertSep: got %v, want ErrStructure", err)
@@ -1899,8 +1899,8 @@ func TestSegregatedAndBufferedBranchDirectoryAndWindowGuards(t *testing.T) {
 								if !bytes.Equal(wIns, rot) {
 									t.Fatal("InsertSep mutated rotted page")
 								}
-								if err := bc.br.Children(cfg, rot, func(UnitID) {}); !errors.Is(err, ErrStructure) {
-									t.Fatalf("Children: got %v, want ErrStructure", err)
+								if _, err := bc.br.AppendChildren(cfg, rot, nil); !errors.Is(err, ErrStructure) {
+									t.Fatalf("AppendChildren: got %v, want ErrStructure", err)
 								}
 								if err := bc.br.SepExtentRefs(cfg, rot, func(KeyExtentRef) {}); !errors.Is(err, ErrStructure) {
 									t.Fatalf("SepExtentRefs: got %v, want ErrStructure", err)

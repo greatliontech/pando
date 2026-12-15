@@ -105,7 +105,11 @@ func sepExtentRefs(b branch, c *Config, page []byte, keyExt func(KeyExtentRef)) 
 }
 
 func children(b branch, c *Config, page []byte, f func(UnitID)) {
-	must(b.Children(c, page, f))
+	kids, err := b.AppendChildren(c, page, nil)
+	must(err)
+	for _, id := range kids {
+		f(id)
+	}
 }
 
 func appendMessage(l BranchBuffered, c *Config, page []byte, m Msg) bool {

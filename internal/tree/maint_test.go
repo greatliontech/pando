@@ -144,7 +144,7 @@ func TestRelocateContent(t *testing.T) {
 			for id, n := range m.retired {
 				retiredBefore[id] = n
 			}
-			moved, done, err := tr.Relocate(bound, 1<<30, func(int, int, int) bool { return true })
+			moved, done, err := tr.RelocateRange(bound, ^node.UnitID(0), 1<<30, func(int, int, int) bool { return true }, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -258,7 +258,7 @@ func TestRelocatePartialSteps(t *testing.T) {
 			}
 			for step := 0; step < 30; step++ {
 				pool += 5 + rng.IntN(56) // the step's freshly drained space
-				if _, _, err := tr.Relocate(bound, 40, hostile); err != nil {
+				if _, _, err := tr.RelocateRange(bound, ^node.UnitID(0), 40, hostile, nil); err != nil {
 					t.Fatalf("step %d: %v", step, err)
 				}
 				if lw.taken > lw.licensed {
@@ -273,7 +273,7 @@ func TestRelocatePartialSteps(t *testing.T) {
 				}
 			}
 			// Then let it finish and verify the vacated set fully moved.
-			moved, done, err := tr.Relocate(bound, 1<<30, func(n, _, _ int) bool { lw.licensed += n; return true })
+			moved, done, err := tr.RelocateRange(bound, ^node.UnitID(0), 1<<30, func(n, _, _ int) bool { lw.licensed += n; return true }, nil)
 			if err != nil || !done {
 				t.Fatalf("final: moved=%d done=%v err=%v", moved, done, err)
 			}
@@ -700,7 +700,6 @@ func TestReaderRefusesEveryMutation(t *testing.T) {
 				{"DeleteRange", func() error { return rd.DeleteRange(nil, nil) }},
 				{"Load", func() error { return rd.Load(sortedSource(map[string]string{"a": "b"})) }},
 				{"Drop", rd.Drop},
-				{"Relocate", func() error { _, _, err := rd.Relocate(0, 1<<30, grant); return err }},
 				{"RelocateRange", func() error { _, _, err := rd.RelocateRange(0, ^node.UnitID(0), 1<<30, grant, nil); return err }},
 				{"RelocateCircuitSlice", func() error {
 					_, _, _, _, err := rd.RelocateCircuitSlice([]node.UnitRange{{Lo: 0, Hi: ^node.UnitID(0)}}, 1<<30, 1<<30, nil, grant, nil)

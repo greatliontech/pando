@@ -199,7 +199,7 @@ func BenchmarkBulkLoad(b *testing.B) {
 		next := 0
 		b.ReportAllocs()
 		b.ResetTimer()
-		for b.Loop() {
+		for i := 0; i < b.N; i++ {
 			if next == len(names) {
 				b.StopTimer()
 				if err := db.Update(context.Background(), func(tx *Tx) error {
@@ -619,7 +619,7 @@ func BenchmarkMaintenance(b *testing.B) {
 			b.ReportAllocs()
 			b.ResetTimer()
 			next := 0
-			for b.Loop() {
+			for i := 0; i < b.N; i++ {
 				if next == pool {
 					b.StopTimer()
 					if err := build(); err != nil {

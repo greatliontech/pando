@@ -111,10 +111,6 @@ func (p *Pager) returnShardAllocs(as []batchAlloc) {
 	p.allocMu.Unlock()
 }
 
-func (s *Shard) rawRun(first node.UnitID, n int) []byte {
-	return s.p.rawRunFor(s.dirty, &s.dirtyBloom, s.dirtyMin, s.dirtyMax, s.committedHW, s.fsize, first, n)
-}
-
 // Readable reports whether n consecutive units starting at first lie
 // inside this shard's batch-local or committed readable bounds.
 func (s *Shard) Readable(first node.UnitID, n int) bool {

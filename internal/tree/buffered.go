@@ -395,14 +395,9 @@ func (t *Tree) enqueueWithStage(path []level, id node.UnitID, buf []byte, mp *no
 	return t.applyOversized(path, id, buf, m)
 }
 
-// spill tries the existing head before adding a new one. Stage each
+// spillAdopt tries the existing head before adding a new one. Stage each
 // prospective head until the spill succeeds: a refusal leaves the
 // original branch and chain intact for the caller's drain.
-func (t *Tree) spill(id node.UnitID, buf []byte, m node.Msg) (ok bool, err error) {
-	ok, _, err = t.spillAdopt(id, buf, m)
-	return ok, err
-}
-
 func (t *Tree) spillAdopt(id node.UnitID, buf []byte, m node.Msg) (ok, chainAdopted bool, err error) {
 	sid, has, err := t.bb.Sidecar(&t.cfg, buf)
 	if err != nil {
@@ -426,17 +421,12 @@ func (t *Tree) spillAdopt(id node.UnitID, buf []byte, m node.Msg) (ok, chainAdop
 	return true, false, nil
 }
 
-// spillHead tries the existing head, then a prepend within the bound.
+// spillHeadAdopt tries the existing head, then a prepend within the bound.
 // A cold or savepoint-frozen head is merged on a reverified private
 // copy: a refused spill must leave the original page linked, not
 // allocate a shadow just to prepend or drain, while preserving the
 // verified chain pages in scratch so an immediate forced drain does not
 // re-read or re-hash the chain.
-func (t *Tree) spillHead(id node.UnitID, buf []byte, sid node.UnitID, m node.Msg) (ok bool, err error) {
-	ok, _, err = t.spillHeadAdopt(id, buf, sid, m)
-	return ok, err
-}
-
 func (t *Tree) spillHeadAdopt(id node.UnitID, buf []byte, sid node.UnitID, m node.Msg) (ok, chainAdopted bool, err error) {
 	if side := t.w.Writable(sid, t.runUnits); side != nil {
 		ok, err = t.bb.SpillMessage(&t.cfg, buf, side, &t.sc, m)
@@ -1283,13 +1273,8 @@ func (t *Tree) inPageRun(id node.UnitID, b []byte) (runView, error) {
 	return runView{t: t, id: id, page: b, n: n}, nil
 }
 
-// bufferedRun resolves a branch page's whole buffered run: the
-// in-page run alone, or merged with the sidecar chain's when one is
-// linked.
-func (t *Tree) bufferedRun(id node.UnitID, b []byte) (runView, error) {
-	return t.bufferedRunInto(id, b, nil)
-}
-
+// bufferedRunInto resolves a branch page's whole buffered run into dst: the
+// in-page run alone, or merged with the sidecar chain's when one is linked.
 func (t *Tree) bufferedRunInto(id node.UnitID, b []byte, dst []node.Msg) (runView, error) {
 	view, err := t.mergedRunViewInto(id, b, dst)
 	if err != nil {

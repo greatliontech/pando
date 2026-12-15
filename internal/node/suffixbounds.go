@@ -14,19 +14,6 @@ const boundLen = 8
 // suffixBoundsOff is where the pair lives when the tree declares a suffix.
 const suffixBoundsOff = headerSize
 
-// boundRegion extracts key's bound region — the suffix's leading
-// min(W, 8) bytes, left-aligned and zero-padded to 8 bytes — into dst.
-// ok is false when the key carries no suffix.
-func boundRegion(c *Config, key []byte, dst *[boundLen]byte) (ok bool) {
-	w := c.SuffixWidth
-	if w == 0 || len(key) < w {
-		return false
-	}
-	*dst = [boundLen]byte{}
-	copy(dst[:], key[len(key)-w:])
-	return true
-}
-
 // boundRegionU64 extracts key's bound region directly into a big-endian
 // 64-bit word without intermediate byte-slice comparisons.
 func boundRegionU64(w int, key []byte) (uint64, bool) {

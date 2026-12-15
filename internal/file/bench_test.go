@@ -317,12 +317,9 @@ func BenchmarkRecoverWithCipher(b *testing.B) {
 		b.ReportAllocs()
 		b.ResetTimer()
 		for b.Loop() {
-			if !SlotEnvelopeValid(slotA[:]) || !SlotEnvelopeValid(slotB[:]) {
-				b.Fatal("SlotEnvelopeValid failed")
-			}
-			m, idx, err := RecoverWithCipher(slotA[:], slotB[:], nil)
-			if err != nil || idx != 1 || m.Seq != 101 {
-				b.Fatalf("RecoverWithCipher: err=%v idx=%d seq=%d", err, idx, m.Seq)
+			m, idx, both, err := RecoverSlots(slotA[:], slotB[:], nil)
+			if err != nil || !both || idx != 1 || m.Seq != 101 {
+				b.Fatalf("RecoverSlots: err=%v both=%v idx=%d seq=%d", err, both, idx, m.Seq)
 			}
 		}
 	})
@@ -360,12 +357,9 @@ func BenchmarkRecoverWithCipher(b *testing.B) {
 		b.ReportAllocs()
 		b.ResetTimer()
 		for b.Loop() {
-			if !SlotEnvelopeValid(slotA[:]) || !SlotEnvelopeValid(slotB[:]) {
-				b.Fatal("SlotEnvelopeValid failed")
-			}
-			m, idx, err := RecoverWithCipher(slotA[:], slotB[:], c)
-			if err != nil || idx != 1 || m.Seq != 101 {
-				b.Fatalf("RecoverWithCipher: err=%v idx=%d seq=%d", err, idx, m.Seq)
+			m, idx, both, err := RecoverSlots(slotA[:], slotB[:], c)
+			if err != nil || !both || idx != 1 || m.Seq != 101 {
+				b.Fatalf("RecoverSlots: err=%v both=%v idx=%d seq=%d", err, both, idx, m.Seq)
 			}
 		}
 	})

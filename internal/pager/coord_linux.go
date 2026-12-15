@@ -54,6 +54,7 @@ func (c *Coordinator) initPlatform(uint64, bool) error {
 }
 
 func (c *Coordinator) closePlatform() {
+	c.plat = coordPlatform{}
 	if c.readerFile != nil {
 		_ = ofdLockRange(c.readerFile.Fd(), unix.F_UNLCK, 1, 1)
 	}

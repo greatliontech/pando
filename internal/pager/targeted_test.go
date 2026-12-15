@@ -43,7 +43,7 @@ func TestMarkerWireRoundTrip(t *testing.T) {
 		{seq: 7, first: 200, count: 4 | rplMarkerBit, alloc: 5}, // marker: target (5, 200, 4)
 		{seq: 7, first: 300, count: 2, alloc: 7},                // established-safe empty interval
 	}
-	seg, err := p.decodeRPLSeg(9, enc(ok))
+	seg, err := p.decodeRPLSegInto(9, enc(ok), nil)
 	if err != nil {
 		t.Fatalf("valid segment with marker rejected: %v", err)
 	}
@@ -61,7 +61,7 @@ func TestMarkerWireRoundTrip(t *testing.T) {
 		{{seq: 7, first: 200, count: 4 | rplMarkerBit, alloc: 9}}, // target seq > own seq
 	}
 	for i, entries := range bad {
-		if _, err := p.decodeRPLSeg(9, enc(entries)); err == nil {
+		if _, err := p.decodeRPLSegInto(9, enc(entries), nil); err == nil {
 			t.Fatalf("malformed marker case %d accepted", i)
 		}
 	}

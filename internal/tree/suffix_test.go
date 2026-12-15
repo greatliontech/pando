@@ -69,7 +69,7 @@ func checkBounds(t *testing.T, tr *Tree, w int) {
 			})
 		case tr.branch.Type():
 			if tr.bb != nil {
-				run, err := tr.bufferedRun(id, b)
+				run, err := tr.bufferedRunInto(id, b, nil)
 				if err != nil {
 					t.Fatal(err)
 				}

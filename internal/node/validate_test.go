@@ -28,14 +28,14 @@ func TestValidateRunOffsets(t *testing.T) {
 		if !runAppend(side, sidecarRunLo, hi, msg) {
 			t.Fatal("exact fit refused")
 		}
-		if err := ValidateSidecar(cfg, side); err != nil {
+		if err := ValidateSidecarMessages(cfg, side, nil); err != nil {
 			t.Fatal(err)
 		}
 		// Both lengths still agree, but the value now claims the first
 		// byte of its own offset. The offset itself is still zero.
 		le.PutUint16(side[sidecarRunLo+3:], uint16(len(msg.Val)+1))
 		le.PutUint16(side[hi-2:], uint16(used+1))
-		if err := ValidateSidecar(cfg, side); !errors.Is(err, ErrStructure) {
+		if err := ValidateSidecarMessages(cfg, side, nil); !errors.Is(err, ErrStructure) {
 			t.Fatalf("directory overlap accepted: %v", err)
 		}
 	})
@@ -57,12 +57,12 @@ func TestValidateRunOffsets(t *testing.T) {
 					t.Fatal("append")
 				}
 			}
-			if err := ValidateSidecar(cfg, side); err != nil {
+			if err := ValidateSidecarMessages(cfg, side, nil); err != nil {
 				t.Fatal(err)
 			}
 			le.PutUint16(side[hi-6:], tc.first)
 			le.PutUint16(side[hi-8:], tc.second)
-			if err := ValidateSidecar(cfg, side); !errors.Is(err, ErrStructure) {
+			if err := ValidateSidecarMessages(cfg, side, nil); !errors.Is(err, ErrStructure) {
 				t.Fatalf("invalid offset accepted: %v", err)
 			}
 		})
@@ -103,7 +103,7 @@ func validateAny(c *Config, page []byte) error {
 	case PageBranchSegBuffer:
 		return BranchBuffered{}.Validate(c, page)
 	case PageBufferSidecar:
-		return ValidateSidecar(c, page)
+		return ValidateSidecarMessages(c, page, nil)
 	}
 	return fmt.Errorf("%w: unknown type %#x", ErrStructure, TypeOf(page))
 }
@@ -200,7 +200,7 @@ func TestBuiltPagesValidateAndWritersPreserveIt(t *testing.T) {
 				t.Fatalf("width %d page %d (type %#x): the writers broke validity: %v", w, pi, src[0], err)
 			}
 			if TypeOf(page) == PageBranchSegBuffer {
-				if err := ValidateSidecar(c, chain); err != nil {
+				if err := ValidateSidecarMessages(c, chain, nil); err != nil {
 					t.Fatalf("width %d: the writers broke the sidecar's validity: %v", w, err)
 				}
 				if !linked(src) {
@@ -214,7 +214,7 @@ func TestBuiltPagesValidateAndWritersPreserveIt(t *testing.T) {
 						if err := validateAny(c, armPage); err != nil {
 							t.Fatalf("width %d page %d: ArmSidecar broke branch validity: %v", w, pi, err)
 						}
-						if err := ValidateSidecar(c, armedSide); err != nil {
+						if err := ValidateSidecarMessages(c, armedSide, nil); err != nil {
 							t.Fatalf("width %d page %d: ArmSidecar broke sidecar validity: %v", w, pi, err)
 						}
 					}
@@ -276,7 +276,7 @@ func TestValidateRejectsEachShapeRot(t *testing.T) {
 		{"plain/data-end-not-the-directory-end", PageBranchPlain, func(p []byte) { le.PutUint16(p[6:], uint16(pageDataEnd(p)+4)) }},
 		{"segb/slots-unordered", PageBranchSegBase, func(p []byte) {
 			dirBase := segbDirBase(c, pageCount(p))
-			off3, _ := segbSlot(c, p, 3)
+			off3, _ := segbSlotAt(p, dirBase, 3)
 			le.PutUint16(p[dirBase+2:], uint16(off3)) // slot 1 starts past its own end (slot 2's start)
 		}},
 		{"segb/data-end-not-the-heap-end", PageBranchSegBase, func(p []byte) { le.PutUint16(p[6:], uint16(pageDataEnd(p)-1)) }},
@@ -335,7 +335,7 @@ func TestValidateRejectsEachShapeRot(t *testing.T) {
 			if le.Uint16(p[dirBase:])&ovfMark == 0 {
 				panic("fixture: slot 0 is not marked on the overflow page")
 			}
-			end, _ := segbSlot(c, p, 1)
+			end, _ := segbSlotAt(p, dirBase, 1)
 			le.PutUint16(p[dirBase:], uint16(end-keyExtSize+1)|ovfMark) // 11 bytes of span
 		}},
 		{"segb/marked-span-short-suffix-for-head4", PageBranchSegBase, func(p []byte) {
@@ -343,11 +343,11 @@ func TestValidateRejectsEachShapeRot(t *testing.T) {
 			if le.Uint16(p[dirBase:])&ovfMark == 0 {
 				panic("fixture: slot 0 is not marked on the overflow page")
 			}
-			end, _ := segbSlot(c, p, 1)
+			end, _ := segbSlotAt(p, dirBase, 1)
 			// 3 resident bytes (< head4Size=4) + 12B keyExt = 15B span.
 			newOff := end - keyExtSize - 3
 			le.PutUint16(p[dirBase:], uint16(newOff)|ovfMark)
-			_, _, _, hb, _, _, _, _ := segbDir(c, p)
+			_, _, _, hb, _, _, _, _ := segbDirAt(c, p, head4Size)
 			putHead4(p[branchStart(c):], p[hb+newOff:hb+end-keyExtSize])
 		}},
 		{"sidecar/message-offset-past-used", PageBufferSidecar, func(p []byte) {
@@ -444,7 +444,7 @@ func TestValidatedPagesAreWriterSafe(t *testing.T) {
 					}
 					page[off] = byte(r.IntN(256))
 				}
-				if validateAny(c, page) != nil || ValidateSidecar(c, chain) != nil {
+				if validateAny(c, page) != nil || ValidateSidecarMessages(c, chain, nil) != nil {
 					continue
 				}
 				accepted[src[0]]++

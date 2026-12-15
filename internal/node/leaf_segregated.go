@@ -131,13 +131,6 @@ func segRemoveGroupSlot(p []byte, lim, headsBase, nR, j int) {
 	}
 }
 
-// segVregEnd is the end of the value region: the RestartMeta base.
-func segVregEnd(c *Config, p []byte) int {
-	ce := c.contentEnd()
-	pref := int(le.Uint16(p[ce-segPrefixLenSize:]))
-	return ce - segPrefixLenSize - pref - segRestartEntrySize*pageRestarts(p)
-}
-
 // segEntryVOff reads the VOff field of the entry at off; restart is whether
 // the entry is a restart form.
 func segEntryVOff(p []byte, off int, restart bool) int {

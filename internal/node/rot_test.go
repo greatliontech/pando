@@ -60,7 +60,7 @@ func readEverything(c *Config, page, side []byte) {
 		}
 		w.ExtentRefs(c, page, func(KeyExtentRef) {}, func(ExtentRef) {})
 		w.RemapExtents(c, cappedPage(page), func(id UnitID) (UnitID, bool) { return id + 1, true })
-		HasMarkedSeps(c, page)
+		AppendBranchChildren(c, page, nil)
 	case PageBranchPlain, PageBranchSegBase, PageBranchSegBuffer:
 		var b branch = BranchPlain{}
 		switch TypeOf(page) {
@@ -81,10 +81,8 @@ func readEverything(c *Config, page, side []byte) {
 			b.SepAt(c, page, i, &kb)
 		}
 		b.DecodeAll(c, page, &kb, sinkS)
-		b.Children(c, page, func(UnitID) {})
 		b.AppendChildren(c, page, nil)
 		AppendBranchChildren(c, page, nil)
-		HasMarkedSeps(c, page)
 		b.SepExtentRefs(c, page, func(KeyExtentRef) {})
 		b.RemapSepExtents(c, cappedPage(page), func(id UnitID) (UnitID, bool) { return id + 1, true })
 		if TypeOf(page) == PageBranchSegBuffer {
@@ -99,7 +97,7 @@ func readEverything(c *Config, page, side []byte) {
 			}
 			for _, k := range probes {
 				bb.BufferRead(c, page, k)
-				bb.BufferLowerBound(c, page, n, k, nil)
+				bb.BufferSeek(c, page, n, k, nil, nil, nil)
 				bb.BufferSeek(c, page, n, k, nil, &m0, &m1)
 				bb.CanSpill(c, page, side, Msg{Op: 1, Key: k, Val: []byte("v")})
 			}
@@ -110,7 +108,7 @@ func readEverything(c *Config, page, side []byte) {
 			bb.MergedRun(c, page, nil, &sc, nil)
 		}
 	case PageBufferSidecar:
-		HasMarkedSeps(c, page)
+		AppendBranchChildren(c, page, nil)
 		var m0, m1 Msg
 		SidecarEndpoints(c, page, &m0, &m1)
 		scnt, _ := SidecarCount(c, page)

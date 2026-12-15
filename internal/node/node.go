@@ -210,10 +210,6 @@ func putHead4(dst, b []byte) {
 	le.PutUint32(dst, head4(b))
 }
 
-func getHead4(src []byte) uint32 {
-	return le.Uint32(src)
-}
-
 func getHead4At(heads []byte, idx int) uint32 {
 	return le.Uint32(heads[idx*4 : idx*4+4])
 }

@@ -550,15 +550,10 @@ func (l BranchBuffered) ValidateMessages(c *Config, page []byte, check func(Msg)
 	return checkErr
 }
 
-// ValidateSidecar checks a sidecar page: typed, reserved header slots zero,
-// and its run packed inside the content past the chain link.
-func ValidateSidecar(c *Config, side []byte) error {
-	return ValidateSidecarMessages(c, side, nil)
-}
-
-// ValidateSidecarMessages checks every structural fact ValidateSidecar
-// checks and, in the same run walk, checks each buffered message with check
-// when non-nil.
+// ValidateSidecarMessages checks a sidecar page — typed, reserved header slots
+// zero, and its run packed and sorted inside the content past the chain link —
+// and, in the same run walk, checks each buffered message with check when
+// non-nil.
 func ValidateSidecarMessages(c *Config, side []byte, check func(Msg) error) error {
 	if len(side) < c.PageSize || !SidecarHeaderOK(side) {
 		return errSideShape

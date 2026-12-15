@@ -183,9 +183,6 @@ type BufferedBranch interface {
 	// ResetBuffer empties the buffer bookkeeping and unlinks any
 	// sidecar, returning its id for the caller to retire.
 	ResetBuffer(c *node.Config, page []byte) (node.UnitID, bool, error)
-	// SetSidecar links an empty typed sidecar page to a page with an
-	// empty buffer; false leaves both unchanged.
-	SetSidecar(c *node.Config, page []byte, side []byte, id node.UnitID) (bool, error)
 	// ArmSidecar moves an unlinked page's non-empty in-page run directly
 	// into an empty typed sidecar page, links the sidecar at id, and
 	// places m in the newly linked empty in-page window; false leaves

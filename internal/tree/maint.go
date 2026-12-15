@@ -65,43 +65,17 @@ func (t *Tree) keyExtRunUnits(ke node.KeyExtentRef) int {
 	return node.ExtentRunUnits(tail)
 }
 
-// ReachRecords is the verifying Reach: page judges every node frame
-// before anything of it is parsed — a non-nil error rejects the
-// frame, nothing of it is read and nothing under it is reached, the
-// walk continues with the next sibling, and the root rejected ends
-// the walk with ErrRootRejected wrapping that error; an accepted
-// leaf's page bytes reach leaf before the leaf's extent runs,
-// borrowed for the call; a non-root page whose read fails, or whose
-// own structure refuses to parse after its verdict accepted it (its
-// extent references, its sidecar link or chain, its child table), is
-// handed to unreadable with its id and the error, which continues
-// the walk (true) — past an unreadable page, and on with whatever of
-// a malformed page still parses, a refused child table naming no
-// child — or fails it (false); the root's own refusal always fails
-// the walk. Sidecar frames are judged by page as well, before their
-// link is read: a rejected or unreadable one ends its chain and the
-// walk goes on to the children. The scrub walks every tree this way
-// and the sweep marks this way, so neither parses a frame its
-// verdict rejected.
-func (t *Tree) ReachRecords(page func(head node.UnitID, units int) error, run func(head node.UnitID, units int), leaf func(id node.UnitID, b []byte), unreadable func(id node.UnitID, err error) bool) error {
-	return t.visitRecords(nil, false, page, run, leaf, unreadable)
-}
-
-// ReachRecordsContext is ReachRecords honoring ctx cancellation between
-// visited frames, sidecar hops, and extent runs.
-func (t *Tree) ReachRecordsContext(ctx context.Context, page func(head node.UnitID, units int) error, run func(head node.UnitID, units int), leaf func(id node.UnitID, b []byte), unreadable func(id node.UnitID, err error) bool) error {
-	return t.visitRecords(ctx, false, page, run, leaf, unreadable)
-}
-
 // ReachDedupContext walks and verifies every reachable node frame, sidecar
 // frame, overflow extent run, and optional leaf payload under fail-closed
-// all-or-nothing semantics, skipping already-completed immutable COW subtrees
-// via skipSubtree and recording completed subtrees via doneSubtree.
+// all-or-nothing semantics, honoring ctx cancellation between visited frames,
+// sidecar hops, and extent runs, skipping already-completed immutable COW
+// subtrees via skipSubtree, and recording completed subtrees via doneSubtree.
 //
-// Unlike ReachRecords and ScrubRecords, ReachDedupContext accepts no
-// unreadable continuation hook: any node, sidecar, extent-run, leaf,
-// structural, depth, or cancellation error aborts the walk immediately without
-// calling doneSubtree on the failing node or any of its ancestors.
+// Unlike ScrubRecordsContext, ReachDedupContext accepts no unreadable
+// continuation hook: any node, sidecar, extent-run, leaf, structural, depth,
+// or cancellation error aborts the walk immediately without calling doneSubtree
+// on the failing node or any of its ancestors. A root frame rejected by page
+// ends the walk with ErrRootRejected wrapping that error.
 func (t *Tree) ReachDedupContext(
 	ctx context.Context,
 	page func(head node.UnitID, units int) error,
@@ -164,19 +138,22 @@ func (t *Tree) ReachDedupContext(
 	return t.visit(t.root, 0, &vf)
 }
 
-// ScrubRecords is ReachRecords with full layout structural validation
-// enabled on every accepted node and sidecar frame (REQ-maint-scrub).
-func (t *Tree) ScrubRecords(page func(head node.UnitID, units int) error, run func(head node.UnitID, units int), leaf func(id node.UnitID, b []byte), unreadable func(id node.UnitID, err error) bool) error {
-	return t.visitRecords(nil, true, page, run, leaf, unreadable)
-}
-
-// ScrubRecordsContext is ScrubRecords honoring ctx cancellation between
+// ScrubRecordsContext walks every reachable node frame, sidecar frame, and
+// overflow extent run with full layout structural validation on every accepted
+// node and sidecar frame (REQ-maint-scrub), honoring ctx cancellation between
 // visited frames, sidecar hops, and extent runs.
+//
+// page judges every node and sidecar frame before anything of it is parsed:
+// a non-nil error rejects the frame without parsing or descending under it
+// (continuing with the next sibling, or ending a sidecar chain), while a
+// rejected root ends the walk with ErrRootRejected wrapping that error. An
+// accepted leaf's page bytes reach leaf before the leaf's extent runs,
+// borrowed for the call. A non-root frame whose read fails, or whose layout
+// validation, extent references, sidecar link/chain, or child table fails
+// after page accepted it, is handed to unreadable with its id and error,
+// continuing the walk when unreadable returns true or failing when false or
+// nil; the root's own failure always fails the walk.
 func (t *Tree) ScrubRecordsContext(ctx context.Context, page func(head node.UnitID, units int) error, run func(head node.UnitID, units int), leaf func(id node.UnitID, b []byte), unreadable func(id node.UnitID, err error) bool) error {
-	return t.visitRecords(ctx, true, page, run, leaf, unreadable)
-}
-
-func (t *Tree) visitRecords(ctx context.Context, validate bool, page func(head node.UnitID, units int) error, run func(head node.UnitID, units int), leaf func(id node.UnitID, b []byte), unreadable func(id node.UnitID, err error) bool) error {
 	if ctx != nil && ctx.Done() == nil {
 		ctx = nil
 	}
@@ -192,7 +169,7 @@ func (t *Tree) visitRecords(ctx context.Context, validate bool, page func(head n
 		verdict:    noopVerdict,
 		leafPage:   leaf,
 		unreadable: unreadable,
-		validate:   validate,
+		validate:   true,
 		ctx:        ctx,
 	}
 	if page != nil {
@@ -228,23 +205,15 @@ func (t *Tree) visitRecords(ctx context.Context, validate bool, page func(head n
 // space; the walk unwinds cleanly and reports done=false.
 const errMaintSpace Error = "maintenance placement space exhausted"
 
-// Relocate moves live content with page ids at or above bound to
-// below-bound placements: node pages shadow through the ordinary COW
-// path, extent runs copy whole (old runs retire), sidecar pages
-// shadow and relink. canAlloc pre-flights each item against the
-// allocatable free space; budget caps the vacated pages. done=false
-// means the walk stopped early (budget or space) with everything
-// moved so far intact — the next step resumes where content still
-// sits high. moved counts vacated pages.
-func (t *Tree) Relocate(bound node.UnitID, budget int, canAlloc func(n, reserveFrames, frameUnits int) bool) (moved int, done bool, err error) {
-	return t.RelocateRange(bound, ^node.UnitID(0), budget, canAlloc, nil)
-}
-
-// RelocateRange is Relocate over a half-open target window [lo, hi):
-// live content whose pages sit inside the window relocates out of it
-// (REQ-maint-defrag's vacate half; the caller bars allocation into
-// the window). Same machinery, budget, and early-stop contract as
-// Relocate — which is the open-ended [bound, top) special case.
+// RelocateRange moves live content whose pages sit inside the half-open target
+// window [lo, hi) out of it (REQ-maint-compact over [bound, ^UnitID(0)),
+// REQ-maint-defrag's vacate half over [lo, hi) while the caller bars
+// allocation into the window): node pages shadow through the ordinary COW
+// path, extent runs copy whole (old runs retire), and sidecar pages shadow and
+// relink. canAlloc pre-flights each item against allocatable free space;
+// budget caps vacated units (subject to optional esc). done=false means the
+// walk stopped early (budget or space) with everything moved so far intact;
+// moved counts vacated units.
 func (t *Tree) RelocateRange(lo, hi node.UnitID, budget int, canAlloc func(n, reserveFrames, frameUnits int) bool, esc *RelocEscalation) (moved int, done bool, err error) {
 	m, _, _, done, err := t.RelocateCircuitSlice([]node.UnitRange{{Lo: lo, Hi: hi}}, budget, 0, nil, canAlloc, esc)
 	return m, done, err

@@ -103,25 +103,16 @@ func (p *Pager) SetCircuitExclusions(ws []node.UnitRange) {
 // observability for the circuit driver's tests.
 func (p *Pager) CircuitExclusionCount() int { return len(p.circuitExcl) }
 
-// DefragTargets returns up to m pack-worthy aligned windows, best
+// DefragTargetsScratch returns up to m pack-worthy aligned windows, best
 // (most reclaimable) first, deterministic: counts descending, lowest
-// window on ties. It also enforces placement headroom: each chosen
-// window's LIVE pages must relocate into reclaimable space OUTSIDE
-// every chosen window, so the running external-capacity balance
-// (total reclaimable minus the chosen windows' frees minus their
-// lives) must stay non-negative — a circuit that chose every
-// fragmented window would have nowhere to put the lives and wedge
+// window on ties, backed by committer-owned scratch storage on p (valid
+// until the next DefragTargetsScratch call on p). It also enforces
+// placement headroom: each chosen window's LIVE pages must relocate into
+// reclaimable space OUTSIDE every chosen window, so the running
+// external-capacity balance (total reclaimable minus the chosen windows'
+// frees minus their lives) must stay non-negative — a circuit that chose
+// every fragmented window would have nowhere to put the lives and wedge
 // on space.
-func (p *Pager) DefragTargets(window, m int) []node.UnitRange {
-	if m <= 0 {
-		return nil
-	}
-	ws, _ := p.defragTargetsInto(nil, window, m)
-	return ws
-}
-
-// DefragTargetsScratch is DefragTargets backed by committer-owned scratch
-// storage on p (valid until the next DefragTargetsScratch call on p).
 func (p *Pager) DefragTargetsScratch(window, m int) []node.UnitRange {
 	if m <= 0 {
 		return nil

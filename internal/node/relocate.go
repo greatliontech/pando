@@ -7,9 +7,9 @@ package node
 // of each moved reference; geometry untouched), the read-only
 // reference enumerator (ExtentRefs/SepExtentRefs, the maintenance
 // reference scan; full DecodeAll here measured ~30% of steady-state
-// CPU), and the child enumerator (Children — the structural walks'
-// descent, which paid full separator decode purely for the
-// pointers). The walks mirror the decode bodies exactly; the
+// CPU), and the child enumerator (AppendChildren / AppendBranchChildren —
+// the structural walks' descent, which paid full separator decode purely
+// for the pointers). The walks mirror the decode bodies exactly; the
 // remap-vs-decode, refs-vs-decode, and children-vs-decode property
 // tests pin them together.
 
@@ -380,37 +380,6 @@ func (l BranchBuffered) SepExtentRefs(c *Config, page []byte, keyExt func(KeyExt
 	return segbSepExtentRefs(c, page, l.Type(), 0, keyExt)
 }
 
-// segbChildren is the shared segregated-family child walk: Ptr0
-// first, then the pointer array below the prefix in separator order.
-// want is the caller layout's type byte — the foreign-page guard is per layout.
-func segbChildren(c *Config, page []byte, want byte, headStride int, f func(UnitID)) error {
-	if !owns(page, want) {
-		return nil
-	}
-	_, p, _, _, _, ptrBase, ce, ok := segbDirAt(c, page, headStride)
-	if !ok {
-		return errSegbLayout
-	}
-	f(ptr0(c, page))
-	ptrs := page[ptrBase : ce-p]
-	for i := 0; i < len(ptrs); i += 8 {
-		f(UnitID(le.Uint64(ptrs[i:])))
-	}
-	return nil
-}
-
-// Children walks the child pointers header-only, Ptr0 first then each
-// separator's pointer in order.
-func (l BranchSegregated) Children(c *Config, page []byte, f func(UnitID)) error {
-	return segbChildren(c, page, l.Type(), head4Size, f)
-}
-
-// Children walks the child pointers header-only; buffer state is
-// untouched — the walk never enters the gap.
-func (l BranchBuffered) Children(c *Config, page []byte, f func(UnitID)) error {
-	return segbChildren(c, page, l.Type(), 0, f)
-}
-
 func segbAppendChildren(c *Config, page []byte, want byte, headStride int, dst []UnitID) ([]UnitID, bool, error) {
 	if !owns(page, want) {
 		return dst, false, nil
@@ -482,28 +451,6 @@ func plainVisitSepRefs(c *Config, page []byte, f func(off int, ke KeyExtentRef))
 			return errPlainCell
 		}
 		f(off+kl, ke)
-	}
-	return nil
-}
-
-// Children walks the child pointers header-only, Ptr0 first then each
-// separator's pointer in order (REQ-format-plain-branch: the pointer
-// trails each cell's separator bytes).
-func (l BranchPlain) Children(c *Config, page []byte, f func(UnitID)) error {
-	if !owns(page, l.Type()) {
-		return nil
-	}
-	n, dirEnd, ce, ok := plainDir(c, page)
-	if !ok {
-		return errPlainDir
-	}
-	f(ptr0(c, page))
-	for i := 0; i < n; i++ {
-		ptr, ok := plainPtrAt(c, page, i, dirEnd, ce)
-		if !ok {
-			return errPlainCell
-		}
-		f(ptr)
 	}
 	return nil
 }
@@ -601,44 +548,5 @@ func AppendBranchChildren(c *Config, page []byte, dst []UnitID) ([]UnitID, bool,
 		return segbAppendChildren(c, page, PageBranchSegBuffer, 0, dst)
 	default:
 		return dst, false, nil
-	}
-}
-
-// HasMarkedSeps reports whether a branch page's directory carries any
-// overflow-marked separator slot, returning true conservatively when a branch
-// directory header fails layout bounds under c.
-func HasMarkedSeps(c *Config, page []byte) bool {
-	if len(page) == 0 {
-		return false
-	}
-	switch page[0] {
-	case PageBranchSegBase, PageBranchSegBuffer:
-		headStride := 0
-		if page[0] == PageBranchSegBase {
-			headStride = head4Size
-		}
-		n, _, dirBase, _, _, _, _, ok := segbDirAt(c, page, headStride)
-		if !ok {
-			return true
-		}
-		return segbHasMarked(page, dirBase, n)
-	case PageBranchPlain:
-		n, _, _, ok := plainDir(c, page)
-		if !ok {
-			return true
-		}
-		bs := branchStart(c)
-		i := 0
-		for ; i+2 <= n; i += 2 {
-			if le.Uint64(page[bs+plainDirEntry*i:])&0x8000000080000000 != 0 {
-				return true
-			}
-		}
-		if i < n && int(le.Uint16(page[bs+plainDirEntry*i+2:]))&ovfMark != 0 {
-			return true
-		}
-		return false
-	default:
-		return false
 	}
 }

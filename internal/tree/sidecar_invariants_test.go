@@ -129,8 +129,8 @@ func buildLinkedBranchTree(t *testing.T, cfg node.Config, chainLen int) (*memPag
 // TestSidecarSpillDepthBoundariesAndEarlyGetHit verifies SpillDepth enforcement
 // across 0, 1, exact limit, and limit+1 on 4 KiB and 8 KiB nodes for Get
 // (including an early hit on page SpillDepth-1 whose SidecarNext != 0!),
-// Cursor (First/Last/SeekGE/SeekLT), Reach, ScrubRecords, Drop, DropLenient,
-// Relocate, and small in-page Put shadowing the branch.
+// Cursor (First/Last/SeekGE/SeekLT), Reach, ScrubRecordsContext, Drop, DropLenient,
+// RelocateRange, and small in-page Put shadowing the branch.
 func TestSidecarSpillDepthBoundariesAndEarlyGetHit(t *testing.T) {
 	for _, pageSize := range []int{4096, 8192} {
 		for _, fence := range []bool{false, true} {
@@ -210,12 +210,13 @@ func TestSidecarSpillDepthBoundariesAndEarlyGetHit(t *testing.T) {
 							}
 						}
 
-						// 3. Reach & ScrubRecords.
+						// 3. Reach & ScrubRecordsContext.
 						reachErr := NewReader(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, root, mp).
 							Reach(func(node.UnitID, int) {}, func(node.UnitID, int) {})
 						var scrubFaults []error
 						scrubErr := NewReader(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, root, mp).
-							ScrubRecords(
+							ScrubRecordsContext(
+								nil,
 								func(node.UnitID, int) error { return nil },
 								func(node.UnitID, int) {},
 								func(node.UnitID, []byte) {},
@@ -231,12 +232,12 @@ func TestSidecarSpillDepthBoundariesAndEarlyGetHit(t *testing.T) {
 						} else {
 							assertStructVerdict(t, "Reach over-depth", reachErr)
 							if len(scrubFaults) == 0 && scrubErr == nil {
-								t.Fatal("ScrubRecords missed over-depth chain")
+								t.Fatal("ScrubRecordsContext missed over-depth chain")
 							}
 							if scrubErr != nil {
-								assertStructVerdict(t, "ScrubRecords err", scrubErr)
+								assertStructVerdict(t, "ScrubRecordsContext err", scrubErr)
 							} else {
-								assertStructVerdict(t, "ScrubRecords fault", scrubFaults[0])
+								assertStructVerdict(t, "ScrubRecordsContext fault", scrubFaults[0])
 							}
 						}
 
@@ -258,7 +259,7 @@ func TestSidecarSpillDepthBoundariesAndEarlyGetHit(t *testing.T) {
 						// 5. Relocate (moving frames >= 1).
 						mpRelo, rootRelo, _ := buildLinkedBranchTree(t, cfg, chainLen)
 						wRelo := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, rootRelo, mpRelo, nil)
-						_, _, reloErr := wRelo.Relocate(1, 1000, func(int, int, int) bool { return true })
+						_, _, reloErr := wRelo.RelocateRange(1, ^node.UnitID(0), 1000, func(int, int, int) bool { return true }, nil)
 						if valid {
 							if reloErr != nil {
 								t.Fatalf("Relocate valid chain: %v", reloErr)
@@ -320,7 +321,7 @@ func TestSidecarSpillDepthBoundariesAndEarlyGetHit(t *testing.T) {
 // TestSidecarPairwiseAndOwnerOverlapMatrix exercises exact-ID and partial
 // multi-unit (8 KiB, runUnits == 2) overlaps between sidecar frames and between
 // a sidecar frame and its owning branch across Get (full walk + early hit),
-// Cursor, ScrubRecords, ReachRecords, Drop, DropLenient, Relocate (both cold
+// Cursor, ScrubRecordsContext, ReachDedupContext, Drop, DropLenient, RelocateRange (both cold
 // branch and already batch-writable branch), and 4 KiB / 8 KiB small in-page Put.
 func TestSidecarPairwiseAndOwnerOverlapMatrix(t *testing.T) {
 	type overlapKind string
@@ -466,14 +467,15 @@ func TestSidecarPairwiseAndOwnerOverlapMatrix(t *testing.T) {
 				}
 				assertStructVerdict(t, "Cursor.First overlap", c.Err())
 
-				// 3. Reach (SweepLeaked) & ScrubRecords.
+				// 3. Reach (SweepLeaked) & ScrubRecordsContext.
 				assertStructVerdict(t, "Reach overlap",
 					NewReader(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, root, mp).
 						Reach(func(node.UnitID, int) {}, func(node.UnitID, int) {}))
 
 				var scrubFaults []error
 				_ = NewReader(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, root, mp).
-					ScrubRecords(
+					ScrubRecordsContext(
+						nil,
 						func(node.UnitID, int) error { return nil },
 						func(node.UnitID, int) {},
 						func(node.UnitID, []byte) {},
@@ -483,19 +485,19 @@ func TestSidecarPairwiseAndOwnerOverlapMatrix(t *testing.T) {
 						},
 					)
 				if len(scrubFaults) != 1 {
-					t.Fatalf("ScrubRecords faults = %v, want 1", scrubFaults)
+					t.Fatalf("ScrubRecordsContext faults = %v, want 1", scrubFaults)
 				}
-				assertStructVerdict(t, "ScrubRecords overlap", scrubFaults[0])
+				assertStructVerdict(t, "ScrubRecordsContext overlap", scrubFaults[0])
 
 				// 4. Small in-page Put shadowing branch (4 KiB and 8 KiB!).
 				mpP, rootP, _ := buildCase()
 				wP := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, rootP, mpP, nil)
 				assertStructVerdict(t, "Put overlap", wP.Put([]byte("tiny"), []byte("x")))
 
-				// 5. Relocate (cold branch AND already batch-writable branch with inherited rotted/overlapping tail!).
+				// 5. RelocateRange (cold branch AND already batch-writable branch with inherited rotted/overlapping tail!).
 				mpR, rootR, _ := buildCase()
 				wR := NewWriter(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, rootR, mpR, nil)
-				_, _, rerr := wR.Relocate(1, 1000, func(int, int, int) bool { return true })
+				_, _, rerr := wR.RelocateRange(1, ^node.UnitID(0), 1000, func(int, int, int) bool { return true }, nil)
 				assertStructVerdict(t, "Relocate overlap", rerr)
 
 				// 6. Strict Drop & DropLenient (0 unretired units reported for already-walked overlap, no double retirement!).
@@ -1096,19 +1098,6 @@ func TestDeleteRangeEmptyStartPreservesCursorsAndZeroAllocs(t *testing.T) {
 			}
 		})
 	}
-}
-
-// replaceUint64Once replaces the first little-endian occurrence of oldVal with
-// newVal inside buf, failing the test if oldVal does not appear.
-func replaceUint64Once(t *testing.T, buf []byte, oldVal, newVal node.UnitID) {
-	t.Helper()
-	var needle [8]byte
-	binary.LittleEndian.PutUint64(needle[:], uint64(oldVal))
-	idx := bytes.Index(buf, needle[:])
-	if idx < 0 {
-		t.Fatalf("unit id %d not found in page", oldVal)
-	}
-	binary.LittleEndian.PutUint64(buf[idx:idx+8], uint64(newVal))
 }
 
 // TestDeleteRangeAllSevenSurvivorUnitIntervalOverlaps tests every retained unit

@@ -2478,16 +2478,6 @@ bindings {
 }
 
 bindings {
-  requirement_id: "REQ-format-message-encoding"
-  content_hash: "edf0387a516f6d7261e9894aa1ce050f9dfef7f58e5cc7d9a78a764e96f24943"
-  source_hash: "edcc104c3ec62c517dc4102f5a5bd42ecbe652694b4e6da0ce275fd0e593540e"
-  backend: "go"
-  symbol: "github.com/greatliontech/pando/internal/node.SidecarLowerBound"
-  role: BINDING_ROLE_IMPLEMENTS
-  shape_hash: "0dd0136b968da338cae9119a061360dd51cd22692c6d2a566c63355b0b9afb3f"
-}
-
-bindings {
   requirement_id: "REQ-format-buffer-sidecar"
   content_hash: "49f3f78af30b4e2cfe06446dc0cbf129f1ffb70d8c2ba0984d5a3e101cd2a046"
   source_hash: "ea8957b0c18746773a829b83f9a532d7d695740166b4961eff0dcdfb426a5550"
@@ -2655,4 +2645,14 @@ bindings {
   symbol: "github.com/greatliontech/pando/internal/pager.TestRPLAndOverflowHeadWireDomainTable"
   role: BINDING_ROLE_TESTS
   shape_hash: "3760ab01817263628279d10e5f3e9a3960ebcfa460f8a91f8efd16a2728bf5e8"
+}
+
+bindings {
+  requirement_id: "REQ-format-message-encoding"
+  content_hash: "edf0387a516f6d7261e9894aa1ce050f9dfef7f58e5cc7d9a78a764e96f24943"
+  source_hash: "edcc104c3ec62c517dc4102f5a5bd42ecbe652694b4e6da0ce275fd0e593540e"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando/internal/node.SidecarSeek"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "fcb17b8ca9145e720678baa9a944f2327b4a280a157f98dd0f2db08afbd6fed6"
 }

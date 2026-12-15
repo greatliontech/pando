@@ -271,7 +271,7 @@ func TestGeometryRelocation(t *testing.T) {
 			// charge is a whole frame.
 			tr, _, _ := geometryRelocShape(t, lc, spill)
 			allow := func(n, reserveFrames, frameUnits int) bool { return true }
-			moved, done, err := tr.Relocate(0, 1<<30, allow)
+			moved, done, err := tr.RelocateRange(0, ^node.UnitID(0), 1<<30, allow, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -287,7 +287,7 @@ func TestGeometryRelocation(t *testing.T) {
 			// the budget alone never refuses an item larger than the
 			// whole budget), then stops.
 			tr2, _, _ := geometryRelocShape(t, lc, spill)
-			moved, done, err = tr2.Relocate(0, 1, allow)
+			moved, done, err = tr2.RelocateRange(0, ^node.UnitID(0), 1, allow, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -361,7 +361,7 @@ func TestReserveUnits(t *testing.T) {
 	lc := layoutCases()[0]
 	tr, _, _ := geometryRelocShape(t, lc, 0)
 	sawChild := false
-	_, _, err := tr.Relocate(0, 1<<30, func(n, reserveFrames, frameUnits int) bool {
+	_, _, err := tr.RelocateRange(0, ^node.UnitID(0), 1<<30, func(n, reserveFrames, frameUnits int) bool {
 		if frameUnits != tr.runUnits {
 			t.Fatalf("frameUnits = %d, want %d", frameUnits, tr.runUnits)
 		}
@@ -369,7 +369,7 @@ func TestReserveUnits(t *testing.T) {
 			sawChild = true
 		}
 		return true
-	})
+	}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

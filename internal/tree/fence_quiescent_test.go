@@ -1132,11 +1132,9 @@ func TestQuiescentBranchBufferedBypass(t *testing.T) {
 		if !node.SubtreeBuffered(mp.arenaAt(tr.Root())) {
 			t.Fatal("root not SubtreeBuffered")
 		}
-		var childKids []node.UnitID
 		bb := node.BranchBuffered{}
-		if err := bb.Children(&cfg, mp.arenaAt(tr.Root()), func(id node.UnitID) {
-			childKids = append(childKids, id)
-		}); err != nil {
+		childKids, err := bb.AppendChildren(&cfg, mp.arenaAt(tr.Root()), nil)
+		if err != nil {
 			t.Fatal(err)
 		}
 		quiescentChildren := 0

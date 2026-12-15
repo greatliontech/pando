@@ -107,13 +107,12 @@ func TestDSTCoordinatorMultiProcessCrashReapAndFutex(t *testing.T) {
 
 						<-waiterParked
 						time.Sleep(2 * time.Millisecond)
-						rel, err := c.AcquireWriter(context.Background(), nil)
-						if err != nil {
-							writerDone <- fmt.Errorf("AcquireWriter: %v", err)
+						if err := c.AcquireWriterDirect(context.Background(), nil); err != nil {
+							writerDone <- fmt.Errorf("AcquireWriterDirect: %v", err)
 							return
 						}
 						c.PublishCommit(12)
-						rel()
+						c.ReleaseWriter()
 						writerDone <- nil
 					})
 				})

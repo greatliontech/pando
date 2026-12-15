@@ -11,6 +11,13 @@ import (
 
 func zeroPage(cfg *Config) []byte { return make([]byte, cfg.PageSize) }
 
+// runAppend inserts m at its sorted rank (after equal keys). False:
+// no room or malformed run.
+func runAppend(b []byte, lo, hi int, m Msg) bool {
+	_, fitted, valid := runAppendChecked(b, lo, hi, m)
+	return fitted && valid
+}
+
 // A sidecar's header has only a type byte. Even on a nonempty page,
 // the message count lives solely in the run trailer, before any footer.
 func checkSidecarCount(t *testing.T, cfg *Config, side []byte, want int) {
@@ -766,11 +773,11 @@ func TestSidecarAt(t *testing.T) {
 		key string
 		pos int
 	}{{"", 0}, {"k-aaa", 0}, {"k-aaz", 1}, {"k-bbb", 1}, {"k-bbb\x00", 3}} {
-		if got, err := SidecarLowerBound(cfg, side, n, []byte(tc.key), nil); err != nil || got != tc.pos {
+		if got, _, _, err := SidecarSeek(cfg, side, n, []byte(tc.key), nil, nil, nil); err != nil || got != tc.pos {
 			t.Fatalf("lower bound %q = %d, %v; want %d", tc.key, got, err, tc.pos)
 		}
 	}
-	if _, err := SidecarLowerBound(cfg, side, n+1, nil, nil); !errors.Is(err, ErrStructure) {
+	if _, _, _, err := SidecarSeek(cfg, side, n+1, nil, nil, nil, nil); !errors.Is(err, ErrStructure) {
 		t.Fatalf("changed count: %v", err)
 	}
 	const rejected StructError = "rejected middle slot"
@@ -780,7 +787,7 @@ func TestSidecarAt(t *testing.T) {
 		}
 		return nil
 	}
-	if _, err := SidecarLowerBound(cfg, side, n, []byte("k-aaa"), check); err != rejected {
+	if _, _, _, err := SidecarSeek(cfg, side, n, []byte("k-aaa"), check, nil, nil); err != rejected {
 		t.Fatalf("skipped validation on a non-result probe: %v", err)
 	}
 	for _, badIdx := range []int{-1, len(want)} {
@@ -803,8 +810,8 @@ func TestSidecarAt(t *testing.T) {
 		t.Fatalf("SidecarAt(corrupt offset) = %v, want ErrStructure", err)
 	}
 	var detail StructError
-	if _, err := SidecarLowerBound(cfg, corruptOff, n, nil, nil); !errors.Is(err, ErrStructure) ||
+	if _, _, _, err := SidecarSeek(cfg, corruptOff, n, nil, nil, nil, nil); !errors.Is(err, ErrStructure) ||
 		!errors.As(err, &detail) || detail == "" {
-		t.Fatalf("SidecarLowerBound(corrupt offset) = %v, want a structural diagnosis", err)
+		t.Fatalf("SidecarSeek(corrupt offset) = %v, want a structural diagnosis", err)
 	}
 }

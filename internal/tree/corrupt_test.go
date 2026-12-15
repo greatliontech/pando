@@ -694,7 +694,7 @@ func TestMergeCursorRefusesForeignChild(t *testing.T) {
 		// and any linked sidecar's, as the backward step reads it —
 		// holds no message below the first separator, so the step's
 		// answer rests on the children alone.
-		run, err := f.tr.bufferedRun(f.tr.Root(), root)
+		run, err := f.tr.bufferedRunInto(f.tr.Root(), root, nil)
 		if err != nil {
 			t.Fatal(err)
 		}

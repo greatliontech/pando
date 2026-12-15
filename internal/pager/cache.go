@@ -112,7 +112,7 @@ type plainCache struct {
 }
 
 // scrubBuf holds a pooled 64 KiB + TagSize transient plaintext buffer for
-// cache-bypassing ScrubFrame, ScrubRun, and decodeRPLSeg verification so
+// cache-bypassing ScrubFrame, ScrubRun, and decodeRPLSegInto verification so
 // encrypted scrubs, clones, and opens do not allocate per frame.
 type scrubBuf struct {
 	b [node.MaxPageSize + file.TagSize]byte

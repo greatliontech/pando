@@ -543,8 +543,8 @@ func FuzzBufferOps(f *testing.F) {
 			}
 			if linked {
 				checkSidecarCount(t, cfg, side, len(sideRun))
-				if err := ValidateSidecar(cfg, side); err != nil {
-					t.Fatalf("ValidateSidecar: %v", err)
+				if err := ValidateSidecarMessages(cfg, side, nil); err != nil {
+					t.Fatalf("ValidateSidecarMessages: %v", err)
 				}
 			}
 			// Tight-gap buffer-window check (REQ-format-buffer-window): pack

@@ -256,7 +256,7 @@ func TestSidecarShadowOverARottedPageIsAVerdict(t *testing.T) {
 	le := uint16(0xFFF0)
 	sideBuf[4096-2], sideBuf[4096-1] = byte(le), byte(le>>8)
 	tr.gen++
-	_, err := tr.spillHead(tr.root, rootBuf, sid, node.Msg{Op: opPut, Key: []byte("k")})
+	_, _, err := tr.spillHeadAdopt(tr.root, rootBuf, sid, node.Msg{Op: opPut, Key: []byte("k")})
 	if !errors.Is(err, ErrCorrupt) || !errors.Is(err, node.ErrStructure) {
 		t.Fatalf("a spill's shadow of a rotted sidecar = %v, want ErrCorrupt carrying ErrStructure", err)
 	}
@@ -300,7 +300,7 @@ func TestSidecarShadowRefusesAForeignType(t *testing.T) {
 			sideBuf[0] = tc.typ
 			tr.gen++
 			next := mb.next
-			_, err := tr.spillHead(tr.root, rootBuf, sid, node.Msg{Op: opPut, Key: []byte("k")})
+			_, _, err := tr.spillHeadAdopt(tr.root, rootBuf, sid, node.Msg{Op: opPut, Key: []byte("k")})
 			if !errors.Is(err, ErrCorrupt) {
 				t.Fatalf("a spill's shadow of a page typed %#x = %v, want ErrCorrupt", tc.typ, err)
 			}
@@ -391,7 +391,8 @@ func TestAChainLinkedAtUnitZeroIsRefused(t *testing.T) {
 		// The sound tree's frame count: every node frame and the one
 		// sidecar frame.
 		var sound int
-		if err := tr.ReachRecords(
+		if err := tr.ScrubRecordsContext(
+			nil,
 			func(node.UnitID, int) error { sound++; return nil },
 			func(node.UnitID, int) {}, func(node.UnitID, []byte) {}, nil); err != nil {
 			t.Fatal(err)
@@ -406,7 +407,8 @@ func TestAChainLinkedAtUnitZeroIsRefused(t *testing.T) {
 		tr.gen++
 		var handed []node.UnitID
 		var frames int
-		err := tr.ReachRecords(
+		err := tr.ScrubRecordsContext(
+			nil,
 			func(node.UnitID, int) error { frames++; return nil },
 			func(node.UnitID, int) {},
 			func(node.UnitID, []byte) {},
@@ -448,7 +450,8 @@ func TestAChainLinkedAtUnitZeroIsRefused(t *testing.T) {
 		binary.LittleEndian.PutUint64(rootBuf[at:], uint64(sid))
 		mb.commitAll()
 		var handed []node.UnitID
-		err := tr.ReachRecords(
+		err := tr.ScrubRecordsContext(
+			nil,
 			func(node.UnitID, int) error { return nil },
 			func(node.UnitID, int) {},
 			func(node.UnitID, []byte) {},
@@ -485,7 +488,8 @@ func TestAChainLinkedAtUnitZeroIsRefused(t *testing.T) {
 		binary.LittleEndian.PutUint64(rootBuf[at:], uint64(s0))
 		mb.commitAll()
 		var handed []node.UnitID
-		err := tr.ReachRecords(
+		err := tr.ScrubRecordsContext(
+			nil,
 			func(node.UnitID, int) error { return nil },
 			func(node.UnitID, int) {},
 			func(node.UnitID, []byte) {},
@@ -509,7 +513,8 @@ func TestAChainLinkedAtUnitZeroIsRefused(t *testing.T) {
 		// handed anything.
 		_, tr, _ := build(t)
 		var handed []node.UnitID
-		err := tr.ReachRecords(
+		err := tr.ScrubRecordsContext(
+			nil,
 			func(node.UnitID, int) error { return nil },
 			func(node.UnitID, int) {},
 			func(node.UnitID, []byte) {},
@@ -713,7 +718,8 @@ func TestAMalformedLeafHandsOutNoPage(t *testing.T) {
 	leafBuf[4], leafBuf[5] = 0xFF, 0xFF // the restart count, past the content
 	tr.gen++
 	var served, handed []node.UnitID
-	err := tr.ReachRecords(
+	err := tr.ScrubRecordsContext(
+		nil,
 		func(node.UnitID, int) error { return nil },
 		func(node.UnitID, int) {},
 		func(id node.UnitID, _ []byte) { served = append(served, id) },
@@ -736,6 +742,30 @@ func TestAMalformedLeafHandsOutNoPage(t *testing.T) {
 	for _, id := range served {
 		if id == leaf {
 			t.Fatalf("the malformed leaf %d was handed to the leaf hook", leaf)
+		}
+	}
+
+	// Also verify the non-validating ReachDedupContext path (validate == false,
+	// used by SweepLeaked and CloneTo): ExtentRefs must refuse leaf BEFORE
+	// leafErr sees the malformed page bytes.
+	var dedupServed []node.UnitID
+	derr := tr.ReachDedupContext(
+		nil,
+		func(node.UnitID, int) error { return nil },
+		func(node.UnitID, int) error { return nil },
+		func(id node.UnitID, _ []byte) error {
+			dedupServed = append(dedupServed, id)
+			return nil
+		},
+		nil,
+		nil,
+	)
+	if !errors.Is(derr, ErrCorrupt) || !strings.Contains(derr.Error(), fmt.Sprintf("page %d:", leaf)) {
+		t.Fatalf("ReachDedupContext over malformed leaf = %v, want ErrCorrupt naming leaf %d", derr, leaf)
+	}
+	for _, id := range dedupServed {
+		if id == leaf {
+			t.Fatalf("ReachDedupContext handed malformed leaf %d to leafErr", leaf)
 		}
 	}
 }
@@ -1220,8 +1250,8 @@ func TestUnitSetPagesByRegion(t *testing.T) {
 // TestBufferedMessageEncodingVerdicts verifies that both unknown Op bytes and
 // Delete messages with VLen > 0 are rejected with ErrCorrupt + ErrStructure
 // across in-page buffered branch runs (0x05) and linked sidecar runs (0x07)
-// on ScrubRecords, Get, forward/reverse/suffix-filtered Cursor walks, cold
-// shadow writes (Put, spill, Relocate), drains, DeleteRange, and direct apply
+// on ScrubRecordsContext, Get, forward/reverse/suffix-filtered Cursor walks, cold
+// shadow writes (Put, spillAdopt, RelocateRange), drains, DeleteRange, and direct apply
 // helpers.
 func TestBufferedMessageEncodingVerdicts(t *testing.T) {
 	badMsgs := []struct {
@@ -1285,11 +1315,12 @@ func TestBufferedMessageEncodingVerdicts(t *testing.T) {
 					return m, cfg, rootID, faultID
 				}
 
-				// 1. ScrubRecords catches the invalid message and names faultID.
+				// 1. ScrubRecordsContext catches the invalid message and names faultID.
 				m, cfg, rootID, faultID := build()
 				rd := NewReader(cfg, node.LeafInterleaved{}, node.BranchBuffered{}, rootID, m)
 				var faulted []node.UnitID
-				serr := rd.ScrubRecords(
+				serr := rd.ScrubRecordsContext(
+					nil,
 					func(node.UnitID, int) error { return nil },
 					func(node.UnitID, int) {},
 					nil,
@@ -1303,11 +1334,11 @@ func TestBufferedMessageEncodingVerdicts(t *testing.T) {
 				)
 				if inSidecar {
 					if serr != nil || len(faulted) != 1 || faulted[0] != faultID {
-						t.Fatalf("ScrubRecords sidecar = (%v, %v), want (nil, [%d])", serr, faulted, faultID)
+						t.Fatalf("ScrubRecordsContext sidecar = (%v, %v), want (nil, [%d])", serr, faulted, faultID)
 					}
 				} else {
 					if !errors.Is(serr, ErrCorrupt) || !errors.Is(serr, node.ErrStructure) || !strings.Contains(serr.Error(), fmt.Sprintf("page %d:", faultID)) {
-						t.Fatalf("ScrubRecords root branch = %v, want ErrCorrupt naming page %d", serr, faultID)
+						t.Fatalf("ScrubRecordsContext root branch = %v, want ErrCorrupt naming page %d", serr, faultID)
 					}
 				}
 

@@ -761,7 +761,7 @@ func TestPagerSpaceAndRefusalTable(t *testing.T) {
 
 // FuzzRPLSegmentUntrustedBytes feeds untrusted 4 KiB segment images and mutated
 // valid 0x08 segments across checksummed, unchecksummed, and XAES-256-GCM
-// encrypted pagers into decodeRPLSeg and Open/loadRPL, verifying zero panics,
+// encrypted pagers into decodeRPLSegInto and Open/loadRPL, verifying zero panics,
 // strict REQ-reclaim-log wire-domain invariants on accepted segments, and
 // ErrCorrupt+(ErrStructure|ErrDigest) verdicts or quarantine on malformed chains.
 func FuzzRPLSegmentUntrustedBytes(f *testing.F) {
@@ -834,18 +834,18 @@ func FuzzRPLSegmentUntrustedBytes(f *testing.F) {
 			}
 		}
 
-		seg, err := pg.decodeRPLSeg(segID, buf)
+		seg, err := pg.decodeRPLSegInto(segID, buf, nil)
 		if err != nil {
 			if !errors.Is(err, node.ErrCorrupt) || (!errors.Is(err, node.ErrStructure) && !errors.Is(err, node.ErrDigest)) {
-				t.Fatalf("decodeRPLSeg error %v does not wrap ErrCorrupt+(ErrStructure|ErrDigest)", err)
+				t.Fatalf("decodeRPLSegInto error %v does not wrap ErrCorrupt+(ErrStructure|ErrDigest)", err)
 			}
 			return
 		}
 		if len(seg.entries) < 1 || len(seg.entries) > pg.rplCap() {
-			t.Fatalf("decodeRPLSeg accepted count=%d (cap=%d)", len(seg.entries), pg.rplCap())
+			t.Fatalf("decodeRPLSegInto accepted count=%d (cap=%d)", len(seg.entries), pg.rplCap())
 		}
 		if seg.prev != 0 && seg.prev < metaUnits {
-			t.Fatalf("decodeRPLSeg accepted prev=%d inside meta region", seg.prev)
+			t.Fatalf("decodeRPLSegInto accepted prev=%d inside meta region", seg.prev)
 		}
 		var lastSeq uint64
 		for i, e := range seg.entries {
@@ -869,7 +869,7 @@ func FuzzRPLSegmentUntrustedBytes(f *testing.F) {
 }
 
 // TestRPLAndOverflowHeadWireDomainTable deterministically verifies every
-// REQ-reclaim-log wire-domain rejection in decodeRPLSeg/loadRPL and
+// REQ-reclaim-log wire-domain rejection in decodeRPLSegInto/loadRPL and
 // REQ-format-overflow-head Reserved[1:8]==0 enforcement in Snap.ScrubRun.
 func TestRPLAndOverflowHeadWireDomainTable(t *testing.T) {
 	pg := Pager{checksums: true}
@@ -945,9 +945,9 @@ func TestRPLAndOverflowHeadWireDomainTable(t *testing.T) {
 	for _, tc := range segCases {
 		t.Run("decode/"+tc.name, func(t *testing.T) {
 			in := tc.mut(validBase())
-			_, err := pg.decodeRPLSeg(3, in)
+			_, err := pg.decodeRPLSegInto(3, in, nil)
 			if !errors.Is(err, node.ErrCorrupt) || !errors.Is(err, tc.kind) {
-				t.Fatalf("decodeRPLSeg(%s) = %v, want ErrCorrupt+%v", tc.name, err, tc.kind)
+				t.Fatalf("decodeRPLSegInto(%s) = %v, want ErrCorrupt+%v", tc.name, err, tc.kind)
 			}
 		})
 	}
