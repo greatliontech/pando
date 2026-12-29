@@ -12,13 +12,27 @@ import (
 )
 
 const (
-	txInitRestCap  = 7
-	txMaxRestTrees = 31
+	txInitRestCap    = 7
+	txMaxRestTrees   = 31
+	txMaxFreeHandles = 64
 )
 
 type openTreeSlot struct {
 	name string
 	h    *Tree
+}
+
+type pendingTreeUnits struct {
+	name      string
+	units     *tree.UnitCounters
+	created   bool // true if created via CreateTree in this tx/shard
+	folded    bool // true once folded from a parallel shard gtx into leader
+	surviving bool // whether name remained open at commit/fold
+}
+
+type pendingUnitsSnap struct {
+	created bool
+	kinds   tree.UnitKinds
 }
 
 // Tx is a database transaction — read-only inside View and Snapshot.View, or
@@ -33,18 +47,19 @@ type openTreeSlot struct {
 // mid-flight, Tx becomes abort-only (poisoned) and rolls back even if the
 // closure subsequently returns nil.
 type Tx struct {
-	db        *DB
-	r         tree.PageReader
-	w         tree.PageWriter // nil in views
-	regR      tree.PageReader // reader passed to lazy registry init (sh.CommittedReader() in worker shards)
-	regRoot   node.UnitID     // the registry root this transaction started from
-	seq       uint64          // the commit sequence it started from (catalog key)
-	regReady  bool
-	regState  tree.Tree
-	open0Name string
-	open0     *Tree
-	openRest  []openTreeSlot
-	open      map[string]*Tree
+	db            *DB
+	r             tree.PageReader
+	w             tree.PageWriter // nil in views
+	regR          tree.PageReader // reader passed to lazy registry init (sh.CommittedReader() in worker shards)
+	regRoot       node.UnitID     // the registry root this transaction started from
+	seq           uint64          // the commit sequence it started from (catalog key)
+	regReady      bool
+	regState      tree.Tree
+	open0Name     string
+	open0         *Tree
+	openRest      []openTreeSlot
+	open          map[string]*Tree
+	openOversized bool
 
 	// freelists: handle, tree, and cursor objects live across pool
 	// cycles so warm closures allocate nothing, whereas under -race builds
@@ -68,6 +83,8 @@ type Tx struct {
 	dropped             []string
 	skipped, skipFaults int
 	created             []string
+	pendingUnits        []pendingTreeUnits
+	snapPending         []pendingUnitsSnap
 	deferRegistry       bool
 	folded              []catNamedEntry
 	catBatch            []catNamedEntry
@@ -76,7 +93,32 @@ type Tx struct {
 	snapRoots  []node.UnitID
 	snapDirty  []bool
 	snapEpochs []uint8
-	snapRecs   []tree.RegRecord
+	snapEnts   []catEntry
+	maintUnits tree.UnitCounters
+}
+
+func (tx *Tx) findPendingUnitCounter(name string, created bool) *tree.UnitCounters {
+	for i := range tx.pendingUnits {
+		if tx.pendingUnits[i].name == name {
+			if created {
+				tx.pendingUnits[i].created = true
+			}
+			return tx.pendingUnits[i].units
+		}
+	}
+	return nil
+}
+
+// pendingUnitCounter allocates and stages a new per-tree counter for name once
+// findPendingUnitCounter has confirmed name is not yet in tx.pendingUnits.
+func (tx *Tx) pendingUnitCounter(name string, created bool) *tree.UnitCounters {
+	c := new(tree.UnitCounters)
+	tx.pendingUnits = append(tx.pendingUnits, pendingTreeUnits{
+		name:    name,
+		units:   c,
+		created: created,
+	})
+	return c
 }
 
 func (tx *Tx) keyBytes(name string) []byte {
@@ -152,22 +194,6 @@ func (tx *Tx) getOpen(name string) (*Tree, bool) {
 }
 
 func (tx *Tx) putOpen(name string, h *Tree) {
-	if tx.open0 != nil && tx.open0Name == name {
-		tx.open0 = h
-		return
-	}
-	for i := range tx.openRest {
-		if tx.openRest[i].name == name {
-			tx.openRest[i].h = h
-			return
-		}
-	}
-	if len(tx.open) > 0 {
-		if _, ok := tx.open[name]; ok {
-			tx.open[name] = h
-			return
-		}
-	}
 	if tx.open0 == nil {
 		tx.open0Name, tx.open0 = name, h
 		return
@@ -183,6 +209,9 @@ func (tx *Tx) putOpen(name string, h *Tree) {
 		tx.open = map[string]*Tree{}
 	}
 	tx.open[name] = h
+	if len(tx.open) > txMaxFreeHandles {
+		tx.openOversized = true
+	}
 }
 
 func (tx *Tx) reset(db *DB, r tree.PageReader, w tree.PageWriter, regRoot node.UnitID, seq uint64) {
@@ -198,12 +227,18 @@ func (tx *Tx) resetWith(db *DB, r tree.PageReader, w tree.PageWriter, regR tree.
 	tx.dropped = tx.dropped[:0]
 	clear(tx.created)
 	tx.created = tx.created[:0]
+	clear(tx.pendingUnits)
+	tx.pendingUnits = tx.pendingUnits[:0]
+	tx.snapPending = tx.snapPending[:0]
 	clear(tx.folded)
 	tx.folded = tx.folded[:0]
 	clear(tx.catBatch)
 	tx.catBatch = tx.catBatch[:0]
 	tx.skipped, tx.skipFaults = 0, 0
 	tx.deferRegistry = deferRegistry
+	if tx.open == nil {
+		tx.openOversized = false
+	}
 }
 
 func (tx *Tx) clearScope() {
@@ -264,6 +299,17 @@ func (tx *Tx) release() {
 		clear(tx.created)
 		tx.created = tx.created[:0]
 	}
+	if cap(tx.pendingUnits) > txMaxFreeHandles {
+		tx.pendingUnits = nil
+	} else if len(tx.pendingUnits) > 0 {
+		clear(tx.pendingUnits)
+		tx.pendingUnits = tx.pendingUnits[:0]
+	}
+	if cap(tx.snapPending) > txMaxFreeHandles {
+		tx.snapPending = nil
+	} else {
+		tx.snapPending = tx.snapPending[:0]
+	}
 	if len(tx.folded) > 0 {
 		clear(tx.folded)
 		tx.folded = tx.folded[:0]
@@ -278,7 +324,8 @@ func (tx *Tx) release() {
 		tx.snapRoots = tx.snapRoots[:0]
 		tx.snapDirty = tx.snapDirty[:0]
 		tx.snapEpochs = tx.snapEpochs[:0]
-		tx.snapRecs = tx.snapRecs[:0]
+		clear(tx.snapEnts)
+		tx.snapEnts = tx.snapEnts[:0]
 	}
 	if tx.regReady {
 		tx.regState.ReleasePages()
@@ -293,9 +340,16 @@ func (tx *Tx) release() {
 		tx.openRest[i] = openTreeSlot{}
 	}
 	tx.openRest = tx.openRest[:0]
+	dropOpenMap := tx.openOversized || len(tx.open) > txMaxFreeHandles
 	for name, h := range tx.open {
 		tx.discardHandle(h)
-		delete(tx.open, name)
+		if !dropOpenMap {
+			delete(tx.open, name)
+		}
+	}
+	if dropOpenMap {
+		tx.open = nil
+		tx.openOversized = false
 	}
 }
 
@@ -337,16 +391,30 @@ func (tx *Tx) discardHandle(h *Tree) {
 		h.cursors[i] = nil
 		if !freshHandles && tc != nil {
 			tc.ReleasePages()
-			tx.freeTC = append(tx.freeTC, tc)
-			tx.freeC = append(tx.freeC, cur)
+			if len(tx.freeTC) < txMaxFreeHandles {
+				tx.freeTC = append(tx.freeTC, tc)
+			}
+			if len(tx.freeC) < txMaxFreeHandles {
+				tx.freeC = append(tx.freeC, cur)
+			}
 		}
 	}
-	h.cursors = h.cursors[:0]
+	if cap(h.cursors) > txMaxFreeHandles {
+		h.cursors = nil
+	} else {
+		h.cursors = h.cursors[:0]
+	}
 	if !freshHandles {
 		h.t.ReleasePages()
-		tx.freeT = append(tx.freeT, h.t)
-		tx.freeH = append(tx.freeH, h)
+		if len(tx.freeT) < txMaxFreeHandles {
+			tx.freeT = append(tx.freeT, h.t)
+		}
+		if len(tx.freeH) < txMaxFreeHandles {
+			tx.freeH = append(tx.freeH, h)
+		}
 	}
+	h.name = ""
+	h.ent = catEntry{}
 	h.t, h.tx = nil, nil
 }
 
@@ -411,25 +479,32 @@ func (tx *Tx) Seq() uint64 {
 // Tree opens an existing named tree within tx, returning ErrTreeNotFound if
 // name does not exist.
 func (tx *Tx) Tree(name string) (*Tree, error) {
+	h, _, err := tx.openExistingTree(name, false)
+	return h, err
+}
+
+func (tx *Tx) openExistingTree(name string, lazyUnits bool) (*Tree, bool, error) {
 	if tx == nil || tx.db == nil {
 		panic(errReleasedTxMsg)
 	}
 	if h, ok := tx.getOpen(name); ok {
-		return h, nil
+		return h, false, nil
 	}
 	if len(tx.dropped) > 0 && tx.wasDropped(name) {
-		return nil, fmt.Errorf("%w: %q", ErrTreeNotFound, name)
+		return nil, false, fmt.Errorf("%w: %q", ErrTreeNotFound, name)
 	}
 	if cat := tx.db.cat.Load(); cat != nil && cat.seq == tx.seq {
 		if ent := cat.lookup(name); ent != nil {
-			return tx.openHandle(name, ent, ent.rec.Root), nil
+			h, scratch := tx.openHandleMode(name, ent, ent.rec.Root, lazyUnits, false)
+			return h, scratch, nil
 		}
 	}
 	ent, err := tx.resolve(name)
 	if err != nil {
-		return nil, translateErr(err)
+		return nil, false, translateErr(err)
 	}
-	return tx.openHandle(name, &ent, ent.rec.Root), nil
+	h, scratch := tx.openHandleMode(name, &ent, ent.rec.Root, lazyUnits, false)
+	return h, scratch, nil
 }
 
 // CreateTree creates a new named tree with cfg and returns its handle. Returns
@@ -497,12 +572,16 @@ func (tx *Tx) CreateTree(name string, cfg TreeConfig) (*Tree, error) {
 	}
 	bb, _ := brow.impl.(tree.BufferedBranch)
 	ent := catEntry{rec: rec, cfg: nc, leaf: lrow, branch: brow, bb: bb}
-	return tx.openHandle(name, &ent, 0), nil
+	return tx.openHandle(name, &ent, 0, true), nil
 }
 
 func (tx *Tx) finishDropTree(name string) error {
 	if !tx.deferRegistry {
 		if _, err := tx.reg().Delete(tx.keyBytes(name)); err != nil {
+			return translateErr(tx.poison(err))
+		}
+	} else if !slices.Contains(tx.created, name) {
+		if _, _, err := tx.reg().Get(tx.keyBytes(name)); err != nil {
 			return translateErr(tx.poison(err))
 		}
 	}
@@ -586,7 +665,8 @@ type txSnap struct {
 	roots               []node.UnitID
 	dirty               []bool
 	epochs              []uint8
-	recs                []tree.RegRecord
+	ents                []catEntry
+	pending             []pendingUnitsSnap
 	droppedLen          int
 	createdLen          int
 	skipped, skipFaults int
@@ -594,37 +674,43 @@ type txSnap struct {
 
 func (tx *Tx) snap() txSnap {
 	clear(tx.snapNames)
+	clear(tx.snapEnts)
 	names := tx.snapNames[:0]
 	roots := tx.snapRoots[:0]
 	dirty := tx.snapDirty[:0]
 	epochs := tx.snapEpochs[:0]
-	recs := tx.snapRecs[:0]
-	if tx.open0 != nil {
-		names = append(names, tx.open0Name)
-		roots = append(roots, tx.open0.t.Root())
-		dirty = append(dirty, tx.open0.t.Dirty())
-		epochs = append(epochs, tx.open0.t.RootMaxEpoch())
-		recs = append(recs, tx.open0.ent.rec)
-	}
-	for _, sl := range tx.openRest {
-		names = append(names, sl.name)
-		roots = append(roots, sl.h.t.Root())
-		dirty = append(dirty, sl.h.t.Dirty())
-		epochs = append(epochs, sl.h.t.RootMaxEpoch())
-		recs = append(recs, sl.h.ent.rec)
-	}
-	for name, h := range tx.open {
+	ents := tx.snapEnts[:0]
+	appendHandle := func(name string, h *Tree) {
 		names = append(names, name)
 		roots = append(roots, h.t.Root())
 		dirty = append(dirty, h.t.Dirty())
 		epochs = append(epochs, h.t.RootMaxEpoch())
-		recs = append(recs, h.ent.rec)
+		ent := h.ent
+		ent.units = nil
+		ents = append(ents, ent)
+	}
+	if tx.open0 != nil {
+		appendHandle(tx.open0Name, tx.open0)
+	}
+	for _, sl := range tx.openRest {
+		appendHandle(sl.name, sl.h)
+	}
+	for name, h := range tx.open {
+		appendHandle(name, h)
 	}
 	tx.snapNames = names
 	tx.snapRoots = roots
 	tx.snapDirty = dirty
 	tx.snapEpochs = epochs
-	tx.snapRecs = recs
+	tx.snapEnts = ents
+	pending := tx.snapPending[:0]
+	for i := range tx.pendingUnits {
+		pending = append(pending, pendingUnitsSnap{
+			created: tx.pendingUnits[i].created,
+			kinds:   tx.pendingUnits[i].units.Snapshot(),
+		})
+	}
+	tx.snapPending = pending
 	regRoot := tx.regRoot
 	regDirty := false
 	regEpoch := uint8(0)
@@ -641,7 +727,8 @@ func (tx *Tx) snap() txSnap {
 		roots:      roots,
 		dirty:      dirty,
 		epochs:     epochs,
-		recs:       recs,
+		ents:       ents,
+		pending:    pending,
 		droppedLen: len(tx.dropped),
 		createdLen: len(tx.created),
 		skipped:    tx.skipped,
@@ -658,6 +745,13 @@ func (tx *Tx) restore(s txSnap) {
 	}
 	clear(tx.created[s.createdLen:])
 	tx.created = tx.created[:s.createdLen]
+	for i, ps := range s.pending {
+		tx.pendingUnits[i].created = ps.created
+		tx.pendingUnits[i].units.Reset()
+		tx.pendingUnits[i].units.AddKinds(ps.kinds)
+	}
+	clear(tx.pendingUnits[len(s.pending):])
+	tx.pendingUnits = tx.pendingUnits[:len(s.pending)]
 	tx.skipped, tx.skipFaults = s.skipped, s.skipFaults
 	var reDropped map[string]struct{}
 	if len(tx.dropped) > s.droppedLen {
@@ -672,22 +766,16 @@ func (tx *Tx) restore(s txSnap) {
 	for i, name := range s.names {
 		kept[name] = struct{}{}
 		_, rd := reDropped[name]
-		if h, ok := tx.getOpen(name); ok && !rd {
-			h.t.SetRoot(s.roots[i], s.dirty[i], s.epochs[i])
-			h.ent.rec.Root = s.roots[i]
-			continue
-		} else if ok {
+		if h, ok := tx.getOpen(name); ok {
+			if !rd {
+				h.t.SetRoot(s.roots[i], s.dirty[i], s.epochs[i])
+				h.ent.rec.Root = s.roots[i]
+				continue
+			}
 			tx.discard(name)
 		}
-		if !rd {
-			continue
-		}
-		rec := s.recs[i]
-		ent, err := tx.db.serve(rec)
-		if err != nil {
-			panic(fmt.Sprintf("pando: rollback cannot rebuild %q: %v", name, err))
-		}
-		tx.openHandle(name, &ent, s.roots[i]).t.SetRoot(s.roots[i], s.dirty[i], s.epochs[i])
+		ent := s.ents[i]
+		tx.openHandle(name, &ent, s.roots[i], false).t.SetRoot(s.roots[i], s.dirty[i], s.epochs[i])
 	}
 	if tx.open0 != nil {
 		if _, ok := kept[tx.open0Name]; !ok {
@@ -738,6 +826,20 @@ func (tx *Tx) wasDropped(name string) bool {
 func (tx *Tx) foldInto(leader *Tx) error {
 	leader.skipped += tx.skipped
 	leader.skipFaults += tx.skipFaults
+	for _, pu := range tx.pendingUnits {
+		h, open := tx.getOpen(pu.name)
+		k := pu.units.Snapshot()
+		if k == (tree.UnitKinds{}) && (!open || (!pu.created && !h.t.Dirty())) {
+			continue
+		}
+		leader.pendingUnits = append(leader.pendingUnits, pendingTreeUnits{
+			name:      pu.name,
+			units:     pu.units,
+			created:   pu.created,
+			folded:    true,
+			surviving: open,
+		})
+	}
 	var leaderReg *tree.Tree
 	if len(tx.dropped) > 0 || len(tx.created) > 0 {
 		leaderReg = leader.reg()

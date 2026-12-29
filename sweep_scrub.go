@@ -406,7 +406,7 @@ func (db *DB) Scrub(ctx context.Context) (ScrubReport, error) {
 		scrubT := tx.allocTree()
 		defer func() {
 			scrubT.ReleasePages()
-			if !freshHandles {
+			if !freshHandles && len(tx.freeT) < txMaxFreeHandles {
 				tx.freeT = append(tx.freeT, scrubT)
 			}
 		}()

@@ -761,10 +761,12 @@ func TestPostReleaseTxAndTreeConfigPanic(t *testing.T) {
 
 func TestWarmWriteCatalogReusesUnitCounters(t *testing.T) {
 	// Exercise both Tier 1 (slice, <= 32 trees) and Tier 2 (HAMT, > 32 trees):
-	// cold reopen -> View warms db.cat with units==nil -> Update opens a
-	// View-warmed tree read-only while mutating another tree (so the read-only
-	// tree's Root does not change) -> advanceCatalog MUST still upgrade the
-	// catalog entry from units==nil to units!=nil.
+	// reopen and clear db.cat -> View warms db.cat from cold with units == nil ->
+	// Update opens View-warmed trees read-only alongside a sibling public-API
+	// write (keeping units == nil and omitting 0-unit TreeUnits entries for the
+	// read-only trees) -> a dirty empty public-API write (empty Load keeping
+	// rec.Root == 0 unchanged) installs counters and advanceCatalog upgrades
+	// units from nil to non-nil across both catalog tiers.
 	for _, treeCount := range []int{4, 36} {
 		t.Run(fmt.Sprintf("trees=%d", treeCount), func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "cat-units.pando")
@@ -803,12 +805,14 @@ func TestWarmWriteCatalogReusesUnitCounters(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			// Reopen cold: View warms every tree into db.cat with units == nil.
+			// Reopen and clear the verify-seeded catalog so View warms every tree
+			// into db.cat from cold with units == nil.
 			db, err = Open(path, Options{})
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer db.Close()
+			db.cat.Store(nil)
 			if err := db.View(func(tx *Tx) error {
 				for i := range treeCount {
 					if _, err := tx.Tree(fmt.Sprintf("t%02d", i)); err != nil {
@@ -823,9 +827,9 @@ func TestWarmWriteCatalogReusesUnitCounters(t *testing.T) {
 				t.Fatalf("cold View-warmed entry t00 = %+v, want non-nil entry with nil units", ent)
 			}
 
-			// Write transaction opens t00 and t01 without mutating either tree
-			// (Roots unchanged; registry touched to force commit) so both Tier 1
-			// slice and Tier 2 HAMT check units nil -> non-nil with zero spec delta.
+			// Pure read-only opens inside a write transaction (committed via a
+			// public-API write on sibling t02) keep units == nil in db.cat and
+			// omit 0-unit entries for the read-only trees from TreeStats.
 			if err := db.Update(context.Background(), func(tx *Tx) error {
 				if _, err := tx.Tree("t00"); err != nil {
 					return err
@@ -833,14 +837,63 @@ func TestWarmWriteCatalogReusesUnitCounters(t *testing.T) {
 				if _, err := tx.Tree("t01"); err != nil {
 					return err
 				}
-				tx.reg().Touch()
-				return nil
+				t02, err := tx.Tree("t02")
+				if err != nil {
+					return err
+				}
+				return t02.Put([]byte("k"), []byte("v"))
 			}); err != nil {
 				t.Fatal(err)
 			}
-			upgraded := db.cat.Load().lookup("t00")
-			if upgraded == nil || upgraded.units == nil {
-				t.Fatalf("advanceCatalog failed to upgrade units for t00 (trees=%d): %+v", treeCount, upgraded)
+			for _, roName := range []string{"t00", "t01"} {
+				if roEnt := db.cat.Load().lookup(roName); roEnt == nil || roEnt.units != nil {
+					t.Fatalf("read-only write-tx open polluted catalog units for %s (trees=%d): %+v", roName, treeCount, roEnt)
+				}
+			}
+			roStats := db.TreeStats()
+			if _, ok := roStats.TreeUnits["t00"]; ok {
+				t.Fatalf("read-only write-tx open polluted TreeUnits for t00: %v", roStats.TreeUnits)
+			}
+			if _, ok := roStats.TreeUnits["t01"]; ok {
+				t.Fatalf("read-only write-tx open polluted TreeUnits for t01: %v", roStats.TreeUnits)
+			}
+			if roStats.TreeUnits["t02"] == 0 || len(roStats.TreeUnits) != 1 {
+				t.Fatalf("TreeUnits after sibling t02 write = %v, want only non-zero t02", roStats.TreeUnits)
+			}
+
+			// Empty public-API bulk loads on t00 and t01 mark them dirty while
+			// allocating 0 units and keeping rec.Root == 0 unchanged
+			// (catEntrySpecEqual == true && catEntryEqual == false), installing
+			// their counters and upgrading both Tier 1 slice and Tier 2 HAMT
+			// catalog entries from units == nil to units != nil.
+			emptyStream := func() ([]byte, []byte, bool, error) { return nil, nil, false, nil }
+			if err := db.Update(context.Background(), func(tx *Tx) error {
+				tr0, err := tx.Tree("t00")
+				if err != nil {
+					return err
+				}
+				tr1, err := tx.Tree("t01")
+				if err != nil {
+					return err
+				}
+				if err := tr0.Load(emptyStream); err != nil {
+					return err
+				}
+				return tr1.Load(emptyStream)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			for _, name := range []string{"t00", "t01"} {
+				upgraded := db.cat.Load().lookup(name)
+				if upgraded == nil || upgraded.units == nil {
+					t.Fatalf("advanceCatalog failed to upgrade units for %s (trees=%d): %+v", name, treeCount, upgraded)
+				}
+			}
+			emptyDirtyStats := db.TreeStats()
+			for _, name := range []string{"t00", "t01"} {
+				if u, ok := emptyDirtyStats.TreeUnits[name]; !ok || u != 0 {
+					t.Fatalf("TreeUnits[%q] after empty Load = (%d, %v), want (0, true)", name, u, ok)
+				}
 			}
 
 			// Parallel disjoint UpdateScoped batches reuse cached counters and attribute per tree.
@@ -868,7 +921,7 @@ func TestWarmWriteCatalogReusesUnitCounters(t *testing.T) {
 				}
 			}
 
-			st := db.Stats()
+			st := db.TreeStats()
 			for _, name := range targets {
 				if st.TreeUnits[name] == 0 {
 					t.Fatalf("expected non-zero TreeUnits for %q, got %v", name, st.TreeUnits)

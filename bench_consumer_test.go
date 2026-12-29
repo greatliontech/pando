@@ -938,14 +938,14 @@ func traceLiveUnits(t testing.TB, db *DB, before, after Stats, batches int) int 
 	return scrub.Units
 }
 
-func reportTraceWrites(b *testing.B, db *DB, before, after Stats, batches int, trees ...string) {
+func reportTraceWrites(b *testing.B, db *DB, before, after Stats, beforeTrees, afterTrees TreeStats, batches int, trees ...string) {
 	b.Helper()
 	live := traceLiveUnits(b, db, before, after, batches)
 	n := float64(batches)
 	b.ReportMetric(float64(after.WrittenBytes-before.WrittenBytes)/n, "written-B/batch")
 	b.ReportMetric(float64(after.ReusedUnits-before.ReusedUnits)/n, "reused-units/batch")
 	for _, name := range trees {
-		b.ReportMetric(float64(after.TreeUnits[name]-before.TreeUnits[name])/n, name+"-units/batch")
+		b.ReportMetric(float64(afterTrees.TreeUnits[name]-beforeTrees.TreeUnits[name])/n, name+"-units/batch")
 	}
 	b.ReportMetric(float64(after.RegistryUnits-before.RegistryUnits)/n, "registry-units/batch")
 	b.ReportMetric(float64(after.RPLUnits-before.RPLUnits)/n, "rpl-units/batch")
@@ -989,7 +989,7 @@ func (r traceRows) install(t testing.TB, db *DB, name string, cfg TreeConfig, ch
 	}); err != nil {
 		t.Fatal(err)
 	}
-	before := db.Stats().TreeUnitKinds[name]
+	before := db.TreeStats().TreeUnitKinds[name]
 	if cfg.Branch == BranchBuffered && (before.Bulk < 2 || before.Bulk != before.Total()) {
 		t.Fatalf("%s: expected only bulk pages, got %+v", name, before)
 	}
@@ -1008,7 +1008,7 @@ func (r traceRows) install(t testing.TB, db *DB, name string, cfg TreeConfig, ch
 		}); err != nil {
 			t.Fatal(err)
 		}
-		after := db.Stats().TreeUnitKinds[name]
+		after := db.TreeStats().TreeUnitKinds[name]
 		if cfg.Branch == BranchBuffered && (after.Leaf != before.Leaf || after.Branch <= before.Branch) {
 			t.Fatalf("%s: pending writes not established: %+v -> %+v", name, before, after)
 		}
@@ -1382,7 +1382,7 @@ func versionTrace(t testing.TB, state string) (*DB, [][]byte, traceRows, traceRo
 		changes = 96 // more than one 4 KiB window of 45-byte messages
 	}
 	all.install(t, db, "versions", cfg, changes)
-	if state == "active" && db.Stats().TreeUnitKinds["versions"].Sidecar == 0 {
+	if state == "active" && db.TreeStats().TreeUnitKinds["versions"].Sidecar == 0 {
 		t.Fatal("expected sidecar writes in the active version trace")
 	}
 	probes := make([][]byte, ids+1)
@@ -1668,7 +1668,7 @@ func (m mixedTrace) prepare(t testing.TB, db *DB, buffered bool) {
 	if err := db.Checkpoint(ctx); err != nil {
 		t.Fatalf("post-install checkpoint: %v", err)
 	}
-	start := db.Stats()
+	start := db.TreeStats()
 	prev := start.TreeUnitKinds["index"]
 	fills, drains := 0, 0
 	for i, batch := range m.batches {
@@ -1676,7 +1676,7 @@ func (m mixedTrace) prepare(t testing.TB, db *DB, buffered bool) {
 			t.Fatalf("batch %d: %v", i, err)
 		}
 		m.check(t, db, (i+1)*mixedWidth)
-		now := db.Stats().TreeUnitKinds["index"]
+		now := db.TreeStats().TreeUnitKinds["index"]
 		if now.Leaf > prev.Leaf {
 			drains++
 		} else if now.Branch > prev.Branch {
@@ -1692,7 +1692,7 @@ func (m mixedTrace) prepare(t testing.TB, db *DB, buffered bool) {
 	}
 }
 
-func (m mixedTrace) finish(t testing.TB, db *DB, buffered bool, before, after Stats) {
+func (m mixedTrace) finish(t testing.TB, db *DB, buffered bool, before, after TreeStats) {
 	t.Helper()
 	if after.TreeUnits["reserved"] != before.TreeUnits["reserved"] {
 		t.Fatal("reserved index was not quiescent")
@@ -1731,6 +1731,7 @@ func BenchmarkMVCCMixed(b *testing.B) {
 					b.Fatal(err)
 				}
 				before := db.Stats()
+				beforeTrees := db.TreeStats()
 				n := 0
 				b.ReportAllocs()
 				for b.Loop() {
@@ -1745,10 +1746,11 @@ func BenchmarkMVCCMixed(b *testing.B) {
 					}
 				}
 				after := db.Stats()
-				trace.finish(b, db, buffered, before, after)
-				reportTraceWrites(b, db, before, after, n, "primary", "index")
+				afterTrees := db.TreeStats()
+				trace.finish(b, db, buffered, beforeTrees, afterTrees)
+				reportTraceWrites(b, db, before, after, beforeTrees, afterTrees, n, "primary", "index")
 				b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(n), "ns/batch")
-				start, end := before.TreeUnitKinds["index"], after.TreeUnitKinds["index"]
+				start, end := beforeTrees.TreeUnitKinds["index"], afterTrees.TreeUnitKinds["index"]
 				b.ReportMetric(float64(end.Leaf-start.Leaf)/float64(n), "index-leaf-units/batch")
 				b.ReportMetric(float64(end.Sidecar-start.Sidecar)/float64(n), "index-sidecar-units/batch")
 			})
@@ -1804,13 +1806,15 @@ func TestConsumerWorkloadsMatchModel(t *testing.T) {
 			trace := newMixedTrace()
 			trace.prepare(t, db, buffered)
 			before := db.Stats()
+			beforeTrees := db.TreeStats()
 			for _, batch := range trace.batches {
 				if err := mixedUpdate(db, batch, false); err != nil {
 					t.Fatal(err)
 				}
 			}
 			after := db.Stats()
-			trace.finish(t, db, buffered, before, after)
+			afterTrees := db.TreeStats()
+			trace.finish(t, db, buffered, beforeTrees, afterTrees)
 			traceLiveUnits(t, db, before, after, len(trace.batches))
 		})
 	}

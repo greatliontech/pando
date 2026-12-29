@@ -3607,6 +3607,9 @@ func TestScopedParallelRegistryEpochIsolation(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer db2.Close()
+			// Clear the pre-seeded catalog so registry probes descend the 2-level
+			// registry into donorLeaf rather than serving from db2.cat.
+			db2.cat.Store(nil)
 
 			aAllocated := make(chan struct{})
 			var errA, errB error
@@ -3820,6 +3823,9 @@ func TestScopedParallelRegistryEpochIsolation(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer db2.Close()
+			// Clear the pre-seeded catalog so Tree("z_real_tree") descends the 3-level
+			// registry through donorUnit rather than serving from db2.cat.
+			db2.cat.Store(nil)
 
 			// (i) 3-level cached leaf routing fence armed BEFORE allocating donorUnit,
 			// with a read-only sibling group on "b" so the aborted batch keeps donorUnit
@@ -4071,6 +4077,9 @@ func TestScopedParallelRegistryEpochIsolation(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer db2.Close()
+			// Clear the pre-seeded catalog before re-warming only "z_a" and "b" into
+			// db2.cat so neither worker touches tx.reg() during runShardGroup.
+			db2.cat.Store(nil)
 
 			seqBefore := db2.p.Meta().Seq
 			// Warm both "z_a" and "b" into db2.cat so neither worker touches tx.reg()!

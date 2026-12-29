@@ -56,6 +56,9 @@ func (db *DB) Snapshot() (*Snapshot, error) {
 			db.coord.ReleaseReaderSlot(slotIdx)
 			return nil, translateErr(err)
 		}
+		db.p.ShrinkRLock()
+		db.reconcileAdoptedTreeUnits(s, s.Root(), s.Seq())
+		db.p.ShrinkRUnlock()
 		db.snapGate.Add(1)
 		return &Snapshot{db: db, s: s, stripe: stripe, slotIdx: slotIdx}, nil
 	}

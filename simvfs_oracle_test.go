@@ -644,8 +644,18 @@ func (m *modelDB) AssertMatches(t testing.TB, db *DB, checkConfig bool) {
 	if sum := st.RegistryUnitKinds.Leaf + st.RegistryUnitKinds.Branch + st.RegistryUnitKinds.Sidecar + st.RegistryUnitKinds.Overflow + st.RegistryUnitKinds.Bulk; sum != st.RegistryUnits {
 		t.Fatalf("RegistryUnitKinds sum %d != RegistryUnits %d", sum, st.RegistryUnits)
 	}
-	for tn, u := range st.TreeUnits {
-		uk := st.TreeUnitKinds[tn]
+	if sum := st.DroppedTreeUnitKinds.Total(); sum != st.DroppedTreeUnits {
+		t.Fatalf("DroppedTreeUnitKinds sum %d != DroppedTreeUnits %d", sum, st.DroppedTreeUnits)
+	}
+	ts := db.TreeStats()
+	if ts.DroppedTreeUnitKinds.Total() != ts.DroppedTreeUnits || ts.RegistryUnitKinds.Total() != ts.RegistryUnits ||
+		ts.DroppedTreeUnits != st.DroppedTreeUnits || ts.DroppedTreeUnitKinds != st.DroppedTreeUnitKinds ||
+		ts.RegistryUnits != st.RegistryUnits || ts.RegistryUnitKinds != st.RegistryUnitKinds ||
+		ts.RPLUnits != st.RPLUnits {
+		t.Fatalf("TreeStats vs Stats aggregate mismatch: TreeStats=%+v Stats=%+v", ts, st)
+	}
+	for tn, u := range ts.TreeUnits {
+		uk := ts.TreeUnitKinds[tn]
 		if sum := uk.Leaf + uk.Branch + uk.Sidecar + uk.Overflow + uk.Bulk; sum != u {
 			t.Fatalf("TreeUnitKinds[%q] sum %d != TreeUnits %d", tn, sum, u)
 		}

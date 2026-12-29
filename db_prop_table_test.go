@@ -361,15 +361,27 @@ func TestPropDBMultiTreeSnapshotMaintAndClone(t *testing.T) {
 					t.Fatalf("Scrub err=%v faults=%v", err, rep.Faults)
 				}
 				st := db.Stats()
-				for tn, uk := range st.TreeUnitKinds {
+				ts := db.TreeStats()
+				for tn, uk := range ts.TreeUnitKinds {
 					sum := uk.Leaf + uk.Branch + uk.Sidecar + uk.Overflow + uk.Bulk
-					if st.TreeUnits[tn] != sum {
-						t.Fatalf("tree %s TreeUnits=%d != kind sum %d (%+v)", tn, st.TreeUnits[tn], sum, uk)
+					if ts.TreeUnits[tn] != sum {
+						t.Fatalf("tree %s TreeUnits=%d != kind sum %d (%+v)", tn, ts.TreeUnits[tn], sum, uk)
+					}
+					if _, live := curTrees[tn]; !live {
+						t.Fatalf("dropped tree %s retained in TreeStats.TreeUnits", tn)
 					}
 				}
+				if ts.DroppedTreeUnits != ts.DroppedTreeUnitKinds.Total() || st.DroppedTreeUnits != st.DroppedTreeUnitKinds.Total() ||
+					ts.DroppedTreeUnits != st.DroppedTreeUnits || ts.DroppedTreeUnitKinds != st.DroppedTreeUnitKinds {
+					t.Fatalf("DroppedTreeUnits sum mismatch: Stats=%+v TreeStats=%+v", st.DroppedTreeUnitKinds, ts.DroppedTreeUnitKinds)
+				}
 				rk := st.RegistryUnitKinds
-				if st.RegistryUnits != rk.Leaf+rk.Branch+rk.Sidecar+rk.Overflow+rk.Bulk {
+				if st.RegistryUnits != rk.Leaf+rk.Branch+rk.Sidecar+rk.Overflow+rk.Bulk || ts.RegistryUnits != ts.RegistryUnitKinds.Total() ||
+					ts.RegistryUnits != st.RegistryUnits || ts.RegistryUnitKinds != st.RegistryUnitKinds {
 					t.Fatalf("RegistryUnits=%d != kind sum (%+v)", st.RegistryUnits, rk)
+				}
+				if ts.RPLUnits != st.RPLUnits || ts.RPLUnits != db.p.RPLUnits() {
+					t.Fatalf("RPLUnits mismatch: Stats=%d TreeStats=%d pager=%d", st.RPLUnits, ts.RPLUnits, db.p.RPLUnits())
 				}
 			}
 
@@ -923,8 +935,39 @@ func runBatchEquivalence(t testFataller, dir string, specs []batchEquivSpec, wit
 		}
 		return out
 	}
-	if bState, sState := dump(dbBatch), dump(dbSerial); !maps.EqualFunc(bState, sState, maps.Equal) {
+	bState, sState := dump(dbBatch), dump(dbSerial)
+	if !maps.EqualFunc(bState, sState, maps.Equal) {
 		t.Fatalf("batch vs serial state diverged: batch=%v serial=%v", bState, sState)
+	}
+	for _, pair := range []struct {
+		label string
+		d     *DB
+		live  map[string]map[string]string
+	}{
+		{"batch", dbBatch, bState},
+		{"serial", dbSerial, sState},
+	} {
+		ts := pair.d.TreeStats()
+		st := pair.d.Stats()
+		if len(ts.TreeUnits) != len(ts.TreeUnitKinds) {
+			t.Fatalf("%s TreeUnits len=%d != TreeUnitKinds len=%d", pair.label, len(ts.TreeUnits), len(ts.TreeUnitKinds))
+		}
+		for tn, u := range ts.TreeUnits {
+			if _, ok := pair.live[tn]; !ok {
+				t.Fatalf("%s non-live/rolled-back tree %q leaked into TreeStats.TreeUnits (%v)", pair.label, tn, ts.TreeUnits)
+			}
+			if got := ts.TreeUnitKinds[tn].Total(); got != u {
+				t.Fatalf("%s tree %q TreeUnits=%d != TreeUnitKinds.Total()=%d", pair.label, tn, u, got)
+			}
+		}
+		if ts.DroppedTreeUnits != ts.DroppedTreeUnitKinds.Total() || st.DroppedTreeUnits != ts.DroppedTreeUnits ||
+			st.DroppedTreeUnitKinds != ts.DroppedTreeUnitKinds {
+			t.Fatalf("%s dropped unit mismatch: Stats=%+v TreeStats=%+v", pair.label, st.DroppedTreeUnitKinds, ts.DroppedTreeUnitKinds)
+		}
+		if ts.RegistryUnits != ts.RegistryUnitKinds.Total() || st.RegistryUnits != ts.RegistryUnits ||
+			st.RegistryUnitKinds != ts.RegistryUnitKinds || ts.RPLUnits != st.RPLUnits {
+			t.Fatalf("%s registry/RPL unit mismatch: Stats=%+v TreeStats=%+v", pair.label, st, ts)
+		}
 	}
 	assertScrubClean(t, dbBatch)
 	assertScrubClean(t, dbSerial)
@@ -1344,9 +1387,20 @@ func TestPropConcurrentReadersAndScopedWriters(t *testing.T) {
 					}
 					_ = db.WritePressure()
 					st := db.Stats()
-					for tn, uk := range st.TreeUnitKinds {
-						if st.TreeUnits[tn] != uk.Leaf+uk.Branch+uk.Sidecar+uk.Overflow+uk.Bulk {
-							recordErr(fmt.Errorf("Stats kind sum mismatch on %s", tn))
+					if st.DroppedTreeUnits != st.DroppedTreeUnitKinds.Total() || st.RegistryUnits != st.RegistryUnitKinds.Total() {
+						recordErr(fmt.Errorf("Stats scalar kind sum mismatch: %+v", st))
+						return
+					}
+					ts := db.TreeStats()
+					stAfter := db.Stats()
+					if ts.DroppedTreeUnits != ts.DroppedTreeUnitKinds.Total() || ts.RegistryUnits != ts.RegistryUnitKinds.Total() ||
+						ts.RPLUnits < st.RPLUnits || stAfter.RPLUnits < ts.RPLUnits {
+						recordErr(fmt.Errorf("TreeStats aggregate/RPL mismatch: before=%+v TreeStats=%+v after=%+v", st, ts, stAfter))
+						return
+					}
+					for tn, uk := range ts.TreeUnitKinds {
+						if ts.TreeUnits[tn] != uk.Leaf+uk.Branch+uk.Sidecar+uk.Overflow+uk.Bulk {
+							recordErr(fmt.Errorf("TreeStats kind sum mismatch on %s", tn))
 							return
 						}
 					}
@@ -1356,6 +1410,13 @@ func TestPropConcurrentReadersAndScopedWriters(t *testing.T) {
 		wg.Wait()
 		if firstErr != nil {
 			t.Fatal(firstErr)
+		}
+		st := db.Stats()
+		ts := db.TreeStats()
+		if ts.DroppedTreeUnits != st.DroppedTreeUnits || ts.DroppedTreeUnitKinds != st.DroppedTreeUnitKinds ||
+			ts.RegistryUnits != st.RegistryUnits || ts.RegistryUnitKinds != st.RegistryUnitKinds ||
+			ts.RPLUnits != st.RPLUnits {
+			t.Fatalf("quiescent TreeStats vs Stats attribution mismatch: TreeStats=%+v Stats=%+v", ts, st)
 		}
 	})
 }

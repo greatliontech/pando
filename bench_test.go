@@ -1644,3 +1644,77 @@ func BenchmarkCatalogScale(b *testing.B) {
 		})
 	}
 }
+
+// BenchmarkStats measures zero-allocation DB.Stats polling and per-live-tree
+// DB.TreeStats snapshotting across multi-tree stores with committed drops
+// folded out of the live map.
+//
+//gofresh:pure
+func BenchmarkStats(b *testing.B) {
+	val := bytes.Repeat([]byte{'S'}, 64)
+	for _, nLive := range []int{16, 256, 1024} {
+		b.Run(fmt.Sprintf("live=%d", nLive), func(b *testing.B) {
+			db, err := Create("", Options{Memory: true, MaxSize: 512 << 20}, func(tx *Tx) error {
+				for i := range nLive {
+					tr, cerr := tx.CreateTree(fmt.Sprintf("live-%04d", i), TreeConfig{})
+					if cerr != nil {
+						return cerr
+					}
+					if perr := tr.Put([]byte("k"), val); perr != nil {
+						return perr
+					}
+				}
+				for i := range nLive {
+					tr, cerr := tx.CreateTree(fmt.Sprintf("drop-%04d", i), TreeConfig{})
+					if cerr != nil {
+						return cerr
+					}
+					if perr := tr.Put([]byte("k"), val); perr != nil {
+						return perr
+					}
+				}
+				return nil
+			})
+			if err != nil {
+				b.Fatal(err)
+			}
+			b.Cleanup(func() { _ = db.Close() })
+			if err := db.Update(context.Background(), func(tx *Tx) error {
+				for i := range nLive {
+					if derr := tx.DropTree(fmt.Sprintf("drop-%04d", i)); derr != nil {
+						return derr
+					}
+				}
+				return nil
+			}); err != nil {
+				b.Fatal(err)
+			}
+
+			b.Run("stats", func(b *testing.B) {
+				b.ReportAllocs()
+				b.ResetTimer()
+				var sink uint64
+				for b.Loop() {
+					st := db.Stats()
+					sink += st.Commits + st.DroppedTreeUnits + st.RegistryUnits
+				}
+				if sink == 0 {
+					b.Fatal("unexpected zero Stats sink")
+				}
+			})
+
+			b.Run("tree-stats", func(b *testing.B) {
+				b.ReportAllocs()
+				b.ResetTimer()
+				var sink int
+				for b.Loop() {
+					ts := db.TreeStats()
+					sink += len(ts.TreeUnits)
+				}
+				if sink == 0 {
+					b.Fatal("unexpected zero TreeStats sink")
+				}
+			})
+		})
+	}
+}

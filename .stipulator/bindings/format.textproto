@@ -433,8 +433,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-format-unit-attribution"
-  content_hash: "93ee342fb1adf644e45e9d97bd81b5c51d667ff6d08f374cad0ca81b36f67503"
-  source_hash: "c4a5ce3647c48d06fcf2de1d875427090aab9135951cddbec599f882489aea65"
+  content_hash: "005ab737ae55678e9032688572ccbc9a29b3db258a93d89541b018cca9216c68"
+  source_hash: "ff52b95c5e41b303a123ebb47847623afc1b87c1636c1d7c2ca75c545b5f9f60"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestStatsTreeUnits"
   role: BINDING_ROLE_TESTS
@@ -1413,8 +1413,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-format-unit-attribution"
-  content_hash: "93ee342fb1adf644e45e9d97bd81b5c51d667ff6d08f374cad0ca81b36f67503"
-  source_hash: "c4a5ce3647c48d06fcf2de1d875427090aab9135951cddbec599f882489aea65"
+  content_hash: "005ab737ae55678e9032688572ccbc9a29b3db258a93d89541b018cca9216c68"
+  source_hash: "ff52b95c5e41b303a123ebb47847623afc1b87c1636c1d7c2ca75c545b5f9f60"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestPropDBMultiTreeSnapshotMaintAndClone"
   role: BINDING_ROLE_TESTS
@@ -2655,4 +2655,74 @@ bindings {
   symbol: "github.com/greatliontech/pando/internal/node.SidecarSeek"
   role: BINDING_ROLE_IMPLEMENTS
   shape_hash: "fcb17b8ca9145e720678baa9a944f2327b4a280a157f98dd0f2db08afbd6fed6"
+}
+
+bindings {
+  requirement_id: "REQ-format-unit-attribution"
+  content_hash: "005ab737ae55678e9032688572ccbc9a29b3db258a93d89541b018cca9216c68"
+  source_hash: "ff52b95c5e41b303a123ebb47847623afc1b87c1636c1d7c2ca75c545b5f9f60"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestTreeStatsDroppedTreeFoldingAndConservation"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "037139de954f263e3aeab9e63111a103372ad71d23711643898129b724fc4c80"
+}
+
+bindings {
+  requirement_id: "REQ-format-unit-attribution"
+  content_hash: "005ab737ae55678e9032688572ccbc9a29b3db258a93d89541b018cca9216c68"
+  source_hash: "ff52b95c5e41b303a123ebb47847623afc1b87c1636c1d7c2ca75c545b5f9f60"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.DB.TreeStats"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "d1b570f3297607e2219f68e93b778f05d979eda05731e61a6ff5095df3ded2b2"
+}
+
+bindings {
+  requirement_id: "REQ-format-unit-attribution"
+  content_hash: "005ab737ae55678e9032688572ccbc9a29b3db258a93d89541b018cca9216c68"
+  source_hash: "ff52b95c5e41b303a123ebb47847623afc1b87c1636c1d7c2ca75c545b5f9f60"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.DB.Stats"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "ff80cf2500b0aacc92127b86be3adaf516ed5267e84aafff497c839bb3cfcf84"
+}
+
+bindings {
+  requirement_id: "REQ-format-unit-attribution"
+  content_hash: "005ab737ae55678e9032688572ccbc9a29b3db258a93d89541b018cca9216c68"
+  source_hash: "ff52b95c5e41b303a123ebb47847623afc1b87c1636c1d7c2ca75c545b5f9f60"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestTreeStatsStagedAttributionRollbackAndIsolation"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "820e2f27af4bdd5583e5c8e4ecab0b97964bb79c688079ca9914b6fea12d4870"
+}
+
+bindings {
+  requirement_id: "REQ-format-unit-attribution"
+  content_hash: "005ab737ae55678e9032688572ccbc9a29b3db258a93d89541b018cca9216c68"
+  source_hash: "ff52b95c5e41b303a123ebb47847623afc1b87c1636c1d7c2ca75c545b5f9f60"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.DB.commitTreeUnits"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "f8fe746b4cd2d95e7c10acdc7e6b5ff6c299d75d684f712c75339505133952dd"
+}
+
+bindings {
+  requirement_id: "REQ-format-unit-attribution"
+  content_hash: "005ab737ae55678e9032688572ccbc9a29b3db258a93d89541b018cca9216c68"
+  source_hash: "ff52b95c5e41b303a123ebb47847623afc1b87c1636c1d7c2ca75c545b5f9f60"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.DB.reconcileAdoptedTreeUnits"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "278a36e2b0731484ca973a6aad3f19a88838eaf67c63ab672d4323758753338f"
+}
+
+bindings {
+  requirement_id: "REQ-format-unit-attribution"
+  content_hash: "005ab737ae55678e9032688572ccbc9a29b3db258a93d89541b018cca9216c68"
+  source_hash: "ff52b95c5e41b303a123ebb47847623afc1b87c1636c1d7c2ca75c545b5f9f60"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.TestCrossProcessTreeStatsPeerDropReconciliation"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "ceaddaff9168c08e3db456f476647cbaa49e5b368c883c2bc6527c728d9a6713"
 }

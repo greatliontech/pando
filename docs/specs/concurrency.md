@@ -36,7 +36,7 @@ This spec defines the observable semantics of `Update`, `UpdateScoped`, `Checkpo
 
 **REQ-batch-write-pressure** (behavior): `DB` MUST expose instantaneous (non-monotonic) admission telemetry via both `Stats` and lock-free `WritePressure()` — reporting `WriteBacklog` (queued updates plus applying batch items, including queued checkpoints), `WriteWaiters` (goroutines currently blocked on full queue admission), and `WriteSlots` (queue capacity bounding each half of `WriteBacklog`) — blocking callers when saturated without shedding or reordering updates.
 
-**REQ-batch-stats-after-close** (behavior): Calling `Stats` or `WritePressure` during or after `Close` MUST never panic or return `ErrClosed`: after `Close` completes, load gauges (`WriteBacklog`, `WriteWaiters`, `OpenPins`, `PinnedStates`, `OldestPinnedSeq`) read `0`, monotonic counters include close-time checkpoint work, storage levels reflect the final published state, and configuration constants (`WriteSlots`, `MaxSizeUnits`) remain unchanged.
+**REQ-batch-stats-after-close** (behavior): Calling `Stats`, `TreeStats`, or `WritePressure` during or after `Close` MUST never panic or return `ErrClosed`: after `Close` completes, load gauges (`WriteBacklog`, `WriteWaiters`, `OpenPins`, `PinnedStates`, `OldestPinnedSeq`) read `0`, monotonic counters include close-time checkpoint work, storage levels reflect the final published state, and configuration constants (`WriteSlots`, `MaxSizeUnits`) remain unchanged.
 
 ## Design decisions
 

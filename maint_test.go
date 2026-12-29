@@ -2294,3 +2294,441 @@ func seqsOf(states []file.Meta) []uint64 {
 	}
 	return out
 }
+
+func createMaintTestTree(tx *Tx, name, prefix string, cfg TreeConfig, keys, valSize int) error {
+	tr, err := tx.CreateTree(name, cfg)
+	if err != nil {
+		return err
+	}
+	val := strings.Repeat("x", valSize)
+	for i := range keys {
+		if err := tr.Put(fmt.Appendf(nil, "%s-%04d", prefix, i), []byte(val)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// TestCompactAndDefragRecycleCleanHandlesAndStopOnBudgetExhaustion verifies:
+//  1. CompactStep(ctx, 8) over a 256-tree reopened store where tree 0 exhausts
+//     the relocation budget stops early (Done == false) without opening the
+//     remaining 255 trees, keeps writeTx freelists bounded, and attributes
+//     relocated units strictly to tree 0 without polluting TreeStats.TreeUnits
+//     with 0-unit entries for untouched cold trees.
+//  2. DefragStep and CompactStep scanning hundreds of clean non-overlapping
+//     trees recycle clean handles immediately (reusing 1 handle slot with
+//     writeTx.open == nil and zero 0-unit TreeStats entries for untouched trees).
+func TestCompactAndDefragRecycleCleanHandlesAndStopOnBudgetExhaustion(t *testing.T) {
+	const nTrees = 256
+	path := filepath.Join(t.TempDir(), "maint-handles.pando")
+	db, err := Create(path, Options{}, func(tx *Tx) error {
+		// Create hole-donor tree first so freeing it leaves ample contiguous low
+		// free space below the tail for multi-unit relocations.
+		if cerr := createMaintTestTree(tx, "000-hole", "hk", TreeConfig{NodeSize: Node16KiB}, 200, 512); cerr != nil {
+			return cerr
+		}
+		// Create 256 cold trees t-001..t-256 near the front of the file.
+		for i := 1; i <= nTrees; i++ {
+			tr, terr := tx.CreateTree(fmt.Sprintf("t-%03d", i), TreeConfig{})
+			if terr != nil {
+				return terr
+			}
+			if perr := tr.Put([]byte("k"), fmt.Appendf(nil, "v-%03d", i)); perr != nil {
+				return perr
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Drop 000-hole and checkpoint so low free units are reusable, EXCEPT keep a pin
+	// while writing t-000 so t-000 is forced onto the high-water tail!
+	snPin, err := db.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Update(context.Background(), func(tx *Tx) error {
+		return tx.DropTree("000-hole")
+	}); err != nil {
+		_ = snPin.Close()
+		t.Fatal(err)
+	}
+	// Place t-000 (4-unit Node16KiB frames) at the very tail while snPin holds low units,
+	// so two 4-unit Node16KiB frames overlap [hw-8, hw) (straddling the 2 trailing registry
+	// units) and exhaust budget=8 on t-000 alone ("t-000" sorts before "t-001".."t-256")!
+	if err := db.Update(context.Background(), func(tx *Tx) error {
+		return createMaintTestTree(tx, "t-000", "tk", TreeConfig{NodeSize: Node16KiB}, 160, 512)
+	}); err != nil {
+		_ = snPin.Close()
+		t.Fatal(err)
+	}
+	if err := snPin.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Checkpoint(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reopen cold so db.treeUnits starts empty and db.writeTx has fresh empty freelists.
+	db, err = Open(path, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	rep, err := db.CompactStep(context.Background(), 8)
+	if err != nil {
+		t.Fatalf("CompactStep(8): %v", err)
+	}
+	if rep.Moved < 8 || rep.Done {
+		t.Fatalf("CompactStep(8) = %+v, want Moved >= 8 and Done == false when tree 0 exhausts budget", rep)
+	}
+	if !freshHandles {
+		if len(db.writeTx.freeH) > 1 || len(db.writeTx.freeT) > 1 || db.writeTx.open != nil {
+			t.Fatalf("early-exit CompactStep allocated excess handles: freeH=%d freeT=%d open=%v",
+				len(db.writeTx.freeH), len(db.writeTx.freeT), db.writeTx.open)
+		}
+	}
+	ts := db.TreeStats()
+	if ts.TreeUnits["t-000"] == 0 {
+		t.Fatalf("expected relocated units attributed to t-000, got TreeUnits=%v", ts.TreeUnits)
+	}
+	if len(ts.TreeUnits) != 1 {
+		t.Fatalf("expected ONLY t-000 in TreeStats.TreeUnits after early budget exit, got %d entries: %v",
+			len(ts.TreeUnits), ts.TreeUnits)
+	}
+
+	// Now place a new tail tree "z-tail" sorting AFTER all 256 "t-XXX" trees so
+	// CompactStep scans 257 clean trees before relocating "z-tail": clean-handle
+	// recycling must reuse 1 handle slot instead of accumulating 257 open handles,
+	// and untouched cold trees t-001..t-256 must STILL have zero entries in TreeUnits!
+	if err := db.Update(context.Background(), func(tx *Tx) error {
+		return createMaintTestTree(tx, "z-tail", "zk", TreeConfig{}, 40, 256)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Reset writeTx freelists to measure the scan over all 257 trees cleanly.
+	if !freshHandles {
+		db.writeTx.freeH = nil
+		db.writeTx.freeT = nil
+	}
+	if _, err := db.CompactStep(context.Background(), 32); err != nil {
+		t.Fatalf("CompactStep(32): %v", err)
+	}
+	if !freshHandles {
+		if len(db.writeTx.freeH) > 2 || len(db.writeTx.freeT) > 2 || db.writeTx.open != nil {
+			t.Fatalf("full-scan CompactStep failed to recycle clean handles: freeH=%d freeT=%d open=%v",
+				len(db.writeTx.freeH), len(db.writeTx.freeT), db.writeTx.open)
+		}
+	}
+	ts2 := db.TreeStats()
+	for i := 1; i <= nTrees; i++ {
+		name := fmt.Sprintf("t-%03d", i)
+		if u, ok := ts2.TreeUnits[name]; ok {
+			t.Fatalf("untouched cold tree %s polluted TreeStats.TreeUnits with %d", name, u)
+		}
+	}
+
+	// Fragment a contiguous high-water region of "a-frag" (keys 0..95 drain and
+	// fill all earlier low-pool holes 100% live; keys 96..143 alternate free/live;
+	// keys 144..159 cap the tail window 100% live) plus external donor headroom
+	// so DefragStep(ctx, 16) opens a qualifying circuit, relocates live units
+	// strictly from "a-frag", and scans across all 256 clean non-overlapping trees
+	// through CircuitDone using recycled handles (len(writeTx.freeH) <= 2,
+	// writeTx.open == nil, zero cold TreeUnits entries).
+	// Advance the anchor past CompactStep(32)'s retirements so "a-frag"'s leading
+	// keys consume and seal every pre-existing free unit before seeding the
+	// fragmented high-water windows and external donor headroom.
+	if err := db.Update(context.Background(), func(tx *Tx) error {
+		zt, terr := tx.Tree("z-tail")
+		if terr != nil {
+			return terr
+		}
+		return zt.Put([]byte("settle"), []byte("1"))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	fragExtent := bytes.Repeat([]byte{'F'}, 3000)
+	donorExtent := bytes.Repeat([]byte{'D'}, 64<<10)
+	if err := db.Update(context.Background(), func(tx *Tx) error {
+		frag, cerr := tx.CreateTree("a-frag", TreeConfig{})
+		if cerr != nil {
+			return cerr
+		}
+		for i := range 160 {
+			if perr := frag.Put(fmt.Appendf(nil, "fk-%04d", i), fragExtent); perr != nil {
+				return perr
+			}
+		}
+		donor, cerr := tx.CreateTree("a-donor", TreeConfig{})
+		if cerr != nil {
+			return cerr
+		}
+		for i := range 12 {
+			if perr := donor.Put(fmt.Appendf(nil, "dk-%02d", i), donorExtent); perr != nil {
+				return perr
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Update(context.Background(), func(tx *Tx) error {
+		if derr := tx.DropTree("a-donor"); derr != nil {
+			return derr
+		}
+		frag, terr := tx.Tree("a-frag")
+		if terr != nil {
+			return terr
+		}
+		for i := 96; i < 144; i += 2 {
+			if perr := frag.Put(fmt.Appendf(nil, "fk-%04d", i), []byte("tiny")); perr != nil {
+				return perr
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Advance the every-commit anchor past the retirements so both the
+	// alternating interior frees and the external donor headroom are eligible.
+	if err := db.Update(context.Background(), func(tx *Tx) error {
+		frag, terr := tx.Tree("a-frag")
+		if terr != nil {
+			return terr
+		}
+		return frag.Put([]byte("fk-0159"), fragExtent)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Checkpoint(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if !freshHandles {
+		db.writeTx.freeH = nil
+		db.writeTx.freeT = nil
+	}
+	sawWindows := false
+	sawCircuitDone := false
+	totalMoved := 0
+	totalPacked := 0
+	totalMarked := 0
+	for range 16 {
+		drep, derr := db.DefragStep(context.Background(), 16)
+		if derr != nil {
+			t.Fatalf("DefragStep: %v", derr)
+		}
+		if !freshHandles && (len(db.writeTx.freeH) > 2 || db.writeTx.open != nil) {
+			t.Fatalf("DefragStep failed to recycle clean handles: freeH=%d open=%v",
+				len(db.writeTx.freeH), db.writeTx.open)
+		}
+		if drep.Windows > 0 {
+			sawWindows = true
+		}
+		totalMoved += drep.Moved
+		totalPacked += drep.Packed
+		totalMarked += drep.Marked
+		if drep.CircuitDone {
+			sawCircuitDone = true
+			break
+		}
+	}
+	if !sawWindows || !sawCircuitDone || totalMoved == 0 || totalPacked == 0 || totalMarked == 0 {
+		t.Fatalf("DefragStep did not open and complete a full defrag circuit: sawWindows=%v sawCircuitDone=%v moved=%d packed=%d marked=%d",
+			sawWindows, sawCircuitDone, totalMoved, totalPacked, totalMarked)
+	}
+	ts3 := db.TreeStats()
+	if ts3.TreeUnits["a-frag"] == 0 {
+		t.Fatalf("expected DefragStep relocations attributed to a-frag, got %v", ts3.TreeUnits)
+	}
+	for i := 1; i <= nTrees; i++ {
+		name := fmt.Sprintf("t-%03d", i)
+		if u, ok := ts3.TreeUnits[name]; ok {
+			t.Fatalf("DefragStep polluted untouched cold tree %s in TreeStats.TreeUnits with %d", name, u)
+		}
+	}
+	assertScrubClean(t, db)
+
+	// Verify CompactStep(ctx, 4) over 256 trees when tree 0's tail frame
+	// exhausts budget=4 (with a damaged record on unvisited t-256 proving the
+	// loop breaks at remaining==0 without opening unvisited trees), AND verify
+	// single-tree exact budget exhaustion where the names loop ends naturally
+	// with done==true and remaining==0 before tx.reg().
+	t.Run("budget4-and-single-tree-post-loop-guard", func(t *testing.T) {
+		p4 := filepath.Join(t.TempDir(), "b4.pando")
+		opt4 := Options{NoChecksums: true}
+		d4, cerr := Create(p4, opt4, func(tx *Tx) error {
+			hole, herr := tx.CreateTree("000-hole", TreeConfig{})
+			if herr != nil {
+				return herr
+			}
+			if perr := hole.Put([]byte("h"), make([]byte, 64<<10)); perr != nil {
+				return perr
+			}
+			for i := 1; i <= nTrees; i++ {
+				tr, terr := tx.CreateTree(fmt.Sprintf("t-%03d", i), TreeConfig{})
+				if terr != nil {
+					return terr
+				}
+				if perr := tr.Put([]byte("k"), []byte("v")); perr != nil {
+					return perr
+				}
+			}
+			return nil
+		})
+		if cerr != nil {
+			t.Fatal(cerr)
+		}
+		// Poison unvisited t-256's RegRecord so any failure to break at remaining<=0
+		// after t-000 exhausts budget=4 would open t-256 and fail with ErrCorrupt.
+		if uerr := d4.Update(context.Background(), func(tx *Tx) error {
+			bad := tree.RegRecord{GroupTarget: 16, LeafType: 0xFF, BranchType: node.PageBranchPlain}
+			return tx.reg().Put([]byte("t-256"), tree.EncodeRegRecord(bad))
+		}); uerr != nil {
+			t.Fatal(uerr)
+		}
+		pin4, perr := d4.Snapshot()
+		if perr != nil {
+			t.Fatal(perr)
+		}
+		if uerr := d4.Update(context.Background(), func(tx *Tx) error {
+			return tx.DropTree("000-hole")
+		}); uerr != nil {
+			_ = pin4.Close()
+			t.Fatal(uerr)
+		}
+		if uerr := d4.Update(context.Background(), func(tx *Tx) error {
+			t0, terr := tx.CreateTree("t-000", TreeConfig{NodeSize: Node16KiB})
+			if terr != nil {
+				return terr
+			}
+			return t0.Put([]byte("k"), []byte("v"))
+		}); uerr != nil {
+			_ = pin4.Close()
+			t.Fatal(uerr)
+		}
+		_ = pin4.Close()
+		if kerr := d4.Checkpoint(context.Background()); kerr != nil {
+			t.Fatal(kerr)
+		}
+		_ = d4.Close()
+
+		d4, cerr = Open(p4, opt4)
+		if cerr != nil {
+			t.Fatal(cerr)
+		}
+		defer d4.Close()
+		r4, cserr := d4.CompactStep(context.Background(), 4)
+		if cserr != nil {
+			t.Fatalf("CompactStep(4): %v", cserr)
+		}
+		if r4.Moved != 4 || r4.Done {
+			t.Fatalf("CompactStep(4) = %+v, want Moved == 4 and Done == false", r4)
+		}
+		if got := d4.TreeStats(); len(got.TreeUnits) != 1 || got.TreeUnits["t-000"] == 0 {
+			t.Fatalf("CompactStep(4) TreeUnits = %v, want only t-000", got.TreeUnits)
+		}
+
+		// Single-tree database where "only" finishes its own relocation (d == true)
+		// at remaining == 0 while tx.reg()'s trailing unit remains in [bound, hw).
+		p1 := filepath.Join(t.TempDir(), "single.pando")
+		d1, cerr := Create(p1, Options{}, func(tx *Tx) error {
+			return createMaintTestTree(tx, "000-hole", "hk", TreeConfig{NodeSize: Node16KiB}, 80, 512)
+		})
+		if cerr != nil {
+			t.Fatal(cerr)
+		}
+		pin1, perr := d1.Snapshot()
+		if perr != nil {
+			t.Fatal(perr)
+		}
+		if uerr := d1.Update(context.Background(), func(tx *Tx) error {
+			return tx.DropTree("000-hole")
+		}); uerr != nil {
+			_ = pin1.Close()
+			t.Fatal(uerr)
+		}
+		if uerr := d1.Update(context.Background(), func(tx *Tx) error {
+			// Populate two 4-unit Node16KiB leaves + 1 branch = 12 units; the two
+			// rightmost 4-unit frames (8 units) overlap [hw-8, hw) and finish "only"
+			// with d == true and remaining == 0 before tx.reg() is reached.
+			return createMaintTestTree(tx, "only", "ok", TreeConfig{NodeSize: Node16KiB}, 48, 512)
+		}); uerr != nil {
+			_ = pin1.Close()
+			t.Fatal(uerr)
+		}
+		_ = pin1.Close()
+		if kerr := d1.Checkpoint(context.Background()); kerr != nil {
+			t.Fatal(kerr)
+		}
+		r1, cserr := d1.CompactStep(context.Background(), 8)
+		if cserr != nil {
+			t.Fatalf("single-tree CompactStep(8): %v", cserr)
+		}
+		if r1.Moved != 8 || r1.Done {
+			t.Fatalf("single-tree CompactStep(8) = %+v, want Moved == 8 and Done == false", r1)
+		}
+		_ = d1.Close()
+
+		// Corrupt 16-byte RegRecord in CompactStep fails openExistingTree with ErrCorrupt.
+		pBadRec := filepath.Join(t.TempDir(), "badrec.pando")
+		dBad, cerr := Create(pBadRec, Options{NoChecksums: true}, func(tx *Tx) error {
+			return createMaintTestTree(tx, "good", "gk", TreeConfig{}, 10, 64)
+		})
+		if cerr != nil {
+			t.Fatal(cerr)
+		}
+		if uerr := dBad.Update(context.Background(), func(tx *Tx) error {
+			bad := tree.RegRecord{GroupTarget: 16, LeafType: 0xFF, BranchType: node.PageBranchPlain}
+			return tx.reg().Put([]byte("corrupt-rec"), tree.EncodeRegRecord(bad))
+		}); uerr != nil {
+			t.Fatal(uerr)
+		}
+		_ = dBad.Close()
+		dBad, cerr = Open(pBadRec, Options{NoChecksums: true})
+		if cerr != nil {
+			t.Fatal(cerr)
+		}
+		if _, cserr := dBad.CompactStep(context.Background(), 4); !errors.Is(cserr, ErrCorrupt) {
+			_ = dBad.Close()
+			t.Fatalf("CompactStep over corrupt RegRecord err = %v, want ErrCorrupt", cserr)
+		}
+		_ = dBad.Close()
+
+		// Checksummed registry leaf at the tail rotted while open (after runVerified
+		// cached it): tx.Trees succeeds from runVerified, and tx.reg().RelocateRange
+		// rejects the rotted registry frame via ReadJudged with ErrCorrupt+ErrDigest.
+		pRotReg := filepath.Join(t.TempDir(), "rotreg.pando")
+		dRot, cerr := Create(pRotReg, Options{}, func(tx *Tx) error {
+			if kerr := createMaintTestTree(tx, "000-keep", "kk", TreeConfig{}, 1, 16); kerr != nil {
+				return kerr
+			}
+			return createMaintTestTree(tx, "001-hole", "hk", TreeConfig{}, 40, 256)
+		})
+		if cerr != nil {
+			t.Fatal(cerr)
+		}
+		if uerr := dRot.Update(context.Background(), func(tx *Tx) error {
+			return tx.DropTree("001-hole")
+		}); uerr != nil {
+			t.Fatal(uerr)
+		}
+		if kerr := dRot.Checkpoint(context.Background()); kerr != nil {
+			t.Fatal(kerr)
+		}
+		regRootUnit := dRot.committed.Load().Root()
+		// Corrupt the trailing XXH3-64 digest on the live registry root leaf on disk
+		// so tx.Trees reads the already-verified page cleanly while RelocateRange's
+		// ReadJudged re-verifies the digest and fails with ErrCorrupt+ErrDigest.
+		rotAt(t, pRotReg, regRootUnit, UnitSize-8, []byte{0xde, 0xad, 0xbe, 0xef})
+		if _, cserr := dRot.CompactStep(context.Background(), 4); !errors.Is(cserr, ErrCorrupt) || !errors.Is(cserr, ErrDigest) {
+			_ = dRot.Close()
+			t.Fatalf("CompactStep over rotted registry leaf err = %v, want ErrCorrupt+ErrDigest", cserr)
+		}
+		_ = dRot.Close()
+	})
+}

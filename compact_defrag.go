@@ -157,29 +157,36 @@ func (db *DB) followUpCheckpoint(ctx context.Context) error {
 func relocateAll(tx *Tx, names []string, lo, hi node.UnitID, budget int, canAlloc func(n, reserveFrames, frameUnits int) bool, esc *tree.RelocEscalation) (moved int, done bool, err error) {
 	remaining := budget
 	done = true
-	relocate := func(t *tree.Tree) error {
+	for _, name := range names {
 		if remaining <= 0 {
 			done = false
-			return nil
+			break
 		}
-		m, d, err := t.RelocateRange(lo, hi, remaining, canAlloc, esc)
+		_, alreadyOpen := tx.getOpen(name)
+		h, usedScratch, err := tx.openExistingTree(name, true)
+		if err != nil {
+			return moved, false, err
+		}
+		m, d, err := h.t.RelocateRange(lo, hi, remaining, canAlloc, esc)
 		moved += m
 		remaining -= m
 		if !d {
 			done = false
 		}
-		return err
-	}
-	for _, name := range names {
-		h, err := tx.Tree(name)
+		tx.finishMaintTree(name, h, alreadyOpen, usedScratch)
 		if err != nil {
 			return moved, false, err
 		}
-		if err := relocate(h.t); err != nil {
-			return moved, false, err
-		}
 	}
-	if err := relocate(tx.reg()); err != nil {
+	if remaining <= 0 {
+		return moved, false, nil
+	}
+	m, d, err := tx.reg().RelocateRange(lo, hi, remaining, canAlloc, esc)
+	moved += m
+	if !d {
+		done = false
+	}
+	if err != nil {
 		return moved, false, err
 	}
 	return moved, done, nil
@@ -347,11 +354,20 @@ func (db *DB) defragStep(ctx context.Context, budget int, cadenced, accelerated 
 		relocBudget := budget
 		esc := &tree.RelocEscalation{CanPlace: db.p.MaintCanAllocPooled}
 		for c.treeIdx <= len(c.names) && visits > 0 && relocBudget > 0 {
-			var tr *tree.Tree
+			var (
+				tr          *tree.Tree
+				h           *Tree
+				name        string
+				alreadyOpen bool
+				usedScratch bool
+			)
 			if c.treeIdx == len(c.names) {
 				tr = tx.reg()
 			} else {
-				h, err := tx.Tree(c.names[c.treeIdx])
+				name = c.names[c.treeIdx]
+				_, alreadyOpen = tx.getOpen(name)
+				var err error
+				h, usedScratch, err = tx.openExistingTree(name, true)
 				if err != nil {
 					if !errors.Is(err, ErrTreeNotFound) {
 						return err
@@ -363,6 +379,9 @@ func (db *DB) defragStep(ctx context.Context, budget int, cadenced, accelerated 
 				tr = h.t
 			}
 			moved, visited, paused, done, err := tr.RelocateCircuitSlice(c.windows, relocBudget, visits, c.resume, db.p.MaintCanAlloc, esc)
+			if h != nil {
+				tx.finishMaintTree(name, h, alreadyOpen, usedScratch)
+			}
 			rep.Moved += moved
 			relocBudget -= moved
 			visits -= visited

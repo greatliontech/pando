@@ -283,10 +283,11 @@ func TestStatsAfterCloseReturnsTheFinalSnapshot(t *testing.T) {
 				t.Fatal("the failing closure succeeded")
 			}
 			before := db.Stats()
-			if before.Commits == 0 || before.UpdateErrors != 1 || len(before.TreeUnits) != 3 || before.ReclaimBacklogUnits == 0 {
-				t.Fatalf("fixture: %+v", before)
+			beforeTrees := db.TreeStats()
+			if before.Commits == 0 || before.UpdateErrors != 1 || len(beforeTrees.TreeUnits) != 3 || before.ReclaimBacklogUnits == 0 {
+				t.Fatalf("fixture: stats=%+v trees=%+v", before, beforeTrees)
 			}
-			// Stats racing Close: every call returns, and the monotonic
+			// Stats and TreeStats racing Close: every call returns, and the monotonic
 			// counts Close never moves read whole and final on each.
 			stop := make(chan struct{})
 			var torn atomic.Int32
@@ -301,7 +302,7 @@ func TestStatsAfterCloseReturnsTheFinalSnapshot(t *testing.T) {
 			defer stopSpinners()
 			for g := 0; g < 4; g++ {
 				wg.Add(1)
-				go func() {
+				go func(g int) {
 					defer wg.Done()
 					for {
 						select {
@@ -312,21 +313,32 @@ func TestStatsAfterCloseReturnsTheFinalSnapshot(t *testing.T) {
 							if st.Commits != before.Commits || st.Batches != before.Batches || st.Updates != before.Updates || st.RetiredUnits != before.RetiredUnits {
 								torn.Add(1)
 							}
+							if g == 0 {
+								ts := db.TreeStats()
+								if len(ts.TreeUnits) != 3 || ts.RegistryUnits != beforeTrees.RegistryUnits {
+									torn.Add(1)
+								}
+							}
 						}
 					}
-				}()
+				}(g)
 			}
 			if err := db.Close(); err != nil {
 				t.Fatal(err)
 			}
 			stopSpinners()
 			if n := torn.Load(); n != 0 {
-				t.Fatalf("%d Stats calls racing Close read a monotonic count Close never moves at another value", n)
+				t.Fatalf("%d Stats/TreeStats calls racing Close read a monotonic count Close never moves at another value", n)
 			}
 			after := db.Stats()
 			again := db.Stats()
 			if !reflect.DeepEqual(after, again) {
 				t.Fatalf("two Stats after Close differ:\n%+v\n%+v", after, again)
+			}
+			afterTrees := db.TreeStats()
+			againTrees := db.TreeStats()
+			if !reflect.DeepEqual(afterTrees, againTrees) || !reflect.DeepEqual(afterTrees, beforeTrees) {
+				t.Fatalf("TreeStats after Close:\n got %+v\nagain %+v\nwant %+v", afterTrees, againTrees, beforeTrees)
 			}
 			want := before
 			if mode.opt.Anchored {
@@ -351,6 +363,9 @@ func TestStatsAfterCloseReturnsTheFinalSnapshot(t *testing.T) {
 			}
 			if third := db.Stats(); !reflect.DeepEqual(third, after) {
 				t.Fatalf("Stats after a refused second Close changed:\n%+v\n%+v", third, after)
+			}
+			if thirdTrees := db.TreeStats(); !reflect.DeepEqual(thirdTrees, afterTrees) {
+				t.Fatalf("TreeStats after a refused second Close changed:\n%+v\n%+v", thirdTrees, afterTrees)
 			}
 		})
 	}

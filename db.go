@@ -203,12 +203,16 @@ type DB struct {
 	wg        sync.WaitGroup
 
 	// treeUnits holds the per-tree write-attribution counter sets
-	// (Stats.TreeUnits / Stats.TreeUnitKinds). Counters live for the
-	// open, keyed by tree name, attached to tree handles at Tx
-	// wiring. regUnits is the registry tree's counter set.
-	treeUnitsMu sync.Mutex
-	treeUnits   map[string]*tree.UnitCounters
-	regUnits    tree.UnitCounters
+	// (TreeStats.TreeUnits / TreeStats.TreeUnitKinds) paired with the latest
+	// commit sequence at which each entry was verified or committed live.
+	// Counters live while their tree remains live during this open, keyed by
+	// tree name and attached to tree handles at Tx wiring; committed drops
+	// fold into droppedUnits. regUnits is the registry tree's counter set.
+	treeUnitsSeq atomic.Uint64
+	treeUnitsMu  sync.Mutex
+	treeUnits    map[string]treeUnitEntry
+	droppedUnits tree.UnitCounters
+	regUnits     tree.UnitCounters
 
 	// gate orders Update senders and live Views against Close across
 	// cache-line-isolated stripes: both enter it (Update for the send,
@@ -430,6 +434,7 @@ func newDB(p *pager.Pager, writeQueueCap int) (*DB, error) {
 		db.writeTx = &Tx{}
 	}
 	p.SnapshotPublish(&db.committed)
+	db.treeUnitsSeq.Store(p.Meta().Seq)
 	if !p.ReadOnly() && p.LeakPending() {
 		db.recordSkip(p.Meta().Seq, 0)
 	}
@@ -445,14 +450,12 @@ func newDB(p *pager.Pager, writeQueueCap int) (*DB, error) {
 
 // verifyRegistry walks the registry B+tree's frames once at open so a
 // store whose directory pages rotted while closed is refused at Open
-// rather than handing back an unusable handle. Individual tree records
-// are decoded lazily per tree so one damaged record does not bar
-// opening the rest of the database.
+// rather than handing back an unusable handle, bulk-seeding db.cat with
+// every valid tree record in one pass while skipping any damaged record
+// so opening healthy sibling trees succeeds and opening the damaged tree
+// fails lazily with ErrCorrupt.
 func (db *DB) verifyRegistry() error {
-	check := func(tx *Tx) error {
-		return walkRegistry(tx.reg(), nil, nil, func(string) error { return nil })
-	}
-	err := db.View(check)
+	err := db.View(db.verifyAndSeedRegistry)
 	if db.coord != nil && errors.Is(err, ErrReadersFull) {
 		if werr := db.coord.AcquireWriterDirect(context.Background(), nil); werr != nil {
 			return werr
@@ -474,7 +477,7 @@ func (db *DB) verifyRegistry() error {
 		}
 		s, stripe := pinSnap(&db.committed)
 		defer s.Release(stripe)
-		return db.runView(s, check)
+		return db.runView(s, db.verifyAndSeedRegistry)
 	}
 	return err
 }
@@ -563,6 +566,7 @@ func (db *DB) viewCrossProcess(gidx int, fn func(*Tx) error) error {
 		db.p.ShrinkRLock()
 		defer db.p.ShrinkRUnlock()
 	}
+	db.reconcileAdoptedTreeUnits(s, s.Root(), s.Seq())
 	return db.runView(s, fn)
 }
 

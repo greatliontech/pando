@@ -749,6 +749,7 @@ func TestPublicSurfaceNoMergeAndSingleAmortizer(t *testing.T) {
 		reflect.TypeFor[MaintenanceOptions](),
 		reflect.TypeFor[TreeConfig](),
 		reflect.TypeFor[Stats](),
+		reflect.TypeFor[TreeStats](),
 		reflect.TypeFor[UnitKinds](),
 		reflect.TypeFor[WritePressure](),
 		reflect.TypeFor[CompactReport](),

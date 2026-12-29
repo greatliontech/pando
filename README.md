@@ -25,7 +25,7 @@ Named for the quaking-aspen grove that is one clonal organism — many named tre
   - [7. Durability Modes, Pinned Snapshots, and Online Backups](#7-durability-modes-pinned-snapshots-and-online-backups)
   - [8. Cross-Process Sharing and Commit Wakeups (`WaitCommit`)](#8-cross-process-sharing-and-commit-wakeups-waitcommit)
   - [9. Encryption-at-Rest (`XAES-256-GCM`)](#9-encryption-at-rest-xaes-256-gcm)
-  - [10. Online Maintenance, Scrubbing, and Telemetry (`Stats`)](#10-online-maintenance-scrubbing-and-telemetry-stats)
+  - [10. Online Maintenance, Scrubbing, and Telemetry (`Stats`, `TreeStats`, `WritePressure`)](#10-online-maintenance-scrubbing-and-telemetry-stats-treestats-writepressure)
 - [Error Handling](#error-handling)
 - [Architecture, Specifications, and Testing](#architecture-specifications-and-testing)
 - [License](#license)
@@ -535,7 +535,7 @@ db, err := pando.OpenOrCreate("vault.pando", pando.Options{
 
 Opening an encrypted store without its matching key (or an unencrypted store with a key, or a key with `len != 32`) fails immediately at `Open` with `pando.ErrInvalidKey` (never `ErrCorrupt`). Plaintext never enters `MAP_SHARED` or the OS page cache.
 
-### 10. Online Maintenance, Scrubbing, and Telemetry (`Stats`)
+### 10. Online Maintenance, Scrubbing, and Telemetry (`Stats`, `TreeStats`, `WritePressure`)
 
 `pando` reuses retired 4 KiB units automatically via its retired-page log. To verify every reachable page on disk, shrink the file's tail frontier after large deletes, coalesce fragmented free space, or reclaim units skipped by `DropTreeLenient`, either enable the background scheduler via `Options.Maintenance` or drive the bounded verbs explicitly:
 
@@ -577,10 +577,11 @@ if _, err := db.DefragStep(ctx, 512); err != nil {
 	return err
 }
 
-st := db.Stats()
-wp := db.WritePressure() // zero-lock, zero-alloc admission gauge
-fmt.Printf("commits=%d frontier=%dKiB backlog=%d/%d\n",
-	st.Commits, st.FrontierUnits*4, wp.Backlog, wp.Slots)
+st := db.Stats()         // zero-alloc scalar telemetry (includes snapshot-pin and storage gauges)
+ts := db.TreeStats()     // per-tree unit attribution maps (TreeUnits, TreeUnitKinds)
+wp := db.WritePressure() // lock-free, zero-alloc write-queue admission gauges
+fmt.Printf("commits=%d frontier=%dKiB trees=%d backlog=%d/%d\n",
+	st.Commits, st.FrontierUnits*4, len(ts.TreeUnits), wp.Backlog, wp.Slots)
 ```
 
 ## Error Handling

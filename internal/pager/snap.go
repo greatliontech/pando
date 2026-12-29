@@ -241,7 +241,8 @@ func (p *Pager) PinStats() (pins uint64, states uint64, oldest uint64) {
 	}
 	var extBuf [16]ReaderPin
 	extPins := p.coordReadersInto(extBuf[:0], 0)
-	var seenSeqs []uint64
+	var seenBuf [16]uint64
+	seenSeqs := seenBuf[:0]
 	p.snapsMu.Lock()
 	for _, sn := range p.snaps {
 		if n := sn.Refs(); n > 0 {

@@ -16,12 +16,30 @@ type Tree struct {
 	cursors []*Cursor
 }
 
-func (tx *Tx) openHandle(name string, ent *catEntry, root node.UnitID) *Tree {
+func (tx *Tx) openHandle(name string, ent *catEntry, root node.UnitID, created bool) *Tree {
+	h, _ := tx.openHandleMode(name, ent, root, false, created)
+	return h
+}
+
+func (tx *Tx) openHandleMode(name string, ent *catEntry, root node.UnitID, lazyUnits, created bool) (*Tree, bool) {
 	t := tx.allocTree()
 	units := ent.units
+	usedScratch := false
 	if tx.w != nil {
 		if units == nil {
-			units = tx.db.treeUnitCounter(name)
+			units = tx.findPendingUnitCounter(name, created)
+		}
+		if units == nil && (!created || tx.wasDropped(name)) {
+			units = tx.db.lookupTreeUnitCounter(name, tx.seq)
+		}
+		if units == nil {
+			if lazyUnits {
+				tx.maintUnits.Reset()
+				units = &tx.maintUnits
+				usedScratch = true
+			} else {
+				units = tx.pendingUnitCounter(name, created)
+			}
 		}
 		ent.writer(t, root, tx.w, units)
 	} else {
@@ -31,9 +49,25 @@ func (tx *Tx) openHandle(name string, ent *catEntry, root node.UnitID) *Tree {
 	cursors := h.cursors[:0]
 	*h = Tree{tx: tx, name: name, ent: *ent, t: t, cursors: cursors}
 	h.ent.rec.Root = root
-	h.ent.units = units
+	if !usedScratch {
+		h.ent.units = units
+	}
 	tx.putOpen(name, h)
-	return h
+	return h, usedScratch
+}
+
+func (tx *Tx) finishMaintTree(name string, h *Tree, alreadyOpen, usedScratch bool) {
+	if usedScratch {
+		if k := tx.maintUnits.Snapshot(); k != (tree.UnitKinds{}) || h.t.Dirty() {
+			c := tx.pendingUnitCounter(name, false)
+			c.AddKinds(k)
+			h.ent.units = c
+			h.t.SetUnits(c)
+		}
+	}
+	if !alreadyOpen && !h.t.Dirty() {
+		tx.discard(name)
+	}
 }
 
 const (

@@ -578,6 +578,11 @@ func (k UnitKinds) Total() uint64 {
 	return k.Leaf + k.Branch + k.Sidecar + k.Overflow + k.Bulk
 }
 
+// SetUnits rebinds the tree's write-attribution counter set.
+func (t *Tree) SetUnits(pages *UnitCounters) {
+	t.units = pages
+}
+
 // Snapshot reads the counter set once into its plain-value form. The
 // columns are loaded individually while a writer may be advancing
 // them, so a snapshot is a monotone-consistent reading, not an
@@ -589,6 +594,25 @@ func (c *UnitCounters) Snapshot() UnitKinds {
 		Sidecar:  c.cols[kindSidecar].Load(),
 		Overflow: c.cols[kindOverflow].Load(),
 		Bulk:     c.cols[kindBulk].Load(),
+	}
+}
+
+// AddKinds atomically adds each kind column of k into c.
+func (c *UnitCounters) AddKinds(k UnitKinds) {
+	if k == (UnitKinds{}) {
+		return
+	}
+	c.cols[kindLeaf].Add(k.Leaf)
+	c.cols[kindBranch].Add(k.Branch)
+	c.cols[kindSidecar].Add(k.Sidecar)
+	c.cols[kindOverflow].Add(k.Overflow)
+	c.cols[kindBulk].Add(k.Bulk)
+}
+
+// Reset zeroes every column of a transaction-private counter set.
+func (c *UnitCounters) Reset() {
+	for i := range c.cols {
+		c.cols[i].Store(0)
 	}
 }
 

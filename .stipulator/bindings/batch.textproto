@@ -313,8 +313,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-batch-stats-after-close"
-  content_hash: "c841236d0d3b6282bca6dbf010049ffd0bba2a951bb97b26bfdf9cdf8d0c4ddd"
-  source_hash: "fcb607ee1cadeb95bae75aef80620046148e5fbb89c06916aeec5db4ec0e8ddb"
+  content_hash: "8d010a760f81b82d10ac329e9bd50657478e489ff19360240f2052119f43fcac"
+  source_hash: "24c5c133b0f77a0108cef1b6afd8e9d374494b085512100edb065c667619d601"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestStatsAfterCloseReturnsTheFinalSnapshot"
   role: BINDING_ROLE_TESTS
@@ -353,8 +353,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-batch-stats-after-close"
-  content_hash: "c841236d0d3b6282bca6dbf010049ffd0bba2a951bb97b26bfdf9cdf8d0c4ddd"
-  source_hash: "fcb607ee1cadeb95bae75aef80620046148e5fbb89c06916aeec5db4ec0e8ddb"
+  content_hash: "8d010a760f81b82d10ac329e9bd50657478e489ff19360240f2052119f43fcac"
+  source_hash: "24c5c133b0f77a0108cef1b6afd8e9d374494b085512100edb065c667619d601"
   backend: "go"
   symbol: "github.com/greatliontech/pando.TestWritePressureIsStatsWithoutTheMaps"
   role: BINDING_ROLE_TESTS
@@ -719,4 +719,24 @@ bindings {
   symbol: "github.com/greatliontech/pando.TestReleasedAndDroppedHandleExplicitPanics"
   role: BINDING_ROLE_TESTS
   shape_hash: "b1aab76b9ec4907e6a31745ce304d710ee7d5f5455b8a4240eacf6a952743714"
+}
+
+bindings {
+  requirement_id: "REQ-batch-stats-after-close"
+  content_hash: "8d010a760f81b82d10ac329e9bd50657478e489ff19360240f2052119f43fcac"
+  source_hash: "24c5c133b0f77a0108cef1b6afd8e9d374494b085512100edb065c667619d601"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.DB.Stats"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "ff80cf2500b0aacc92127b86be3adaf516ed5267e84aafff497c839bb3cfcf84"
+}
+
+bindings {
+  requirement_id: "REQ-batch-stats-after-close"
+  content_hash: "8d010a760f81b82d10ac329e9bd50657478e489ff19360240f2052119f43fcac"
+  source_hash: "24c5c133b0f77a0108cef1b6afd8e9d374494b085512100edb065c667619d601"
+  backend: "go"
+  symbol: "github.com/greatliontech/pando.DB.TreeStats"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "d1b570f3297607e2219f68e93b778f05d979eda05731e61a6ff5095df3ded2b2"
 }

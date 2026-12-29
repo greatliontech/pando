@@ -191,6 +191,29 @@ func TestWritePressureIsStatsWithoutTheMaps(t *testing.T) {
 	if n := testing.AllocsPerRun(100, func() { db.WritePressure() }); n != 0 {
 		t.Fatalf("WritePressure allocates %v per call, want none", n)
 	}
+	if !freshHandles {
+		if n := testing.AllocsPerRun(100, func() { _ = db.Stats() }); n != 0 {
+			t.Fatalf("Stats allocates %v per call on idle DB, want 0", n)
+		}
+	}
+	if err := db.Update(context.Background(), func(tx *Tx) error {
+		if err := createMaintTestTree(tx, "live", "l", TreeConfig{}, 4, 32); err != nil {
+			return err
+		}
+		return createMaintTestTree(tx, "drop", "d", TreeConfig{}, 4, 32)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Update(context.Background(), func(tx *Tx) error {
+		return tx.DropTree("drop")
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !freshHandles {
+		if n := testing.AllocsPerRun(100, func() { _ = db.Stats() }); n != 0 {
+			t.Fatalf("Stats allocates %v per call with live and dropped trees, want 0", n)
+		}
+	}
 	release, stalled := stallCommitter(db)
 	slots := cap(db.writeq)
 	results := make(chan error, slots+1)

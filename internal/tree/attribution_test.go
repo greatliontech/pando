@@ -221,8 +221,9 @@ func TestUnitAttributionExact(t *testing.T) {
 
 // TestUnitKindColumnsComplete pins the collapse's cardinality
 // identity: every recording column below kindCount surfaces through
-// Snapshot — a kind added without a Snapshot column, or a stale
-// kindCount, breaks the sum.
+// Snapshot and folds 1-to-1 through AddKinds and Reset — a kind added
+// without a Snapshot/AddKinds column, or a stale kindCount, breaks the
+// sum or column equality.
 func TestUnitKindColumnsComplete(t *testing.T) {
 	var ctr UnitCounters
 	var want uint64
@@ -231,7 +232,33 @@ func TestUnitKindColumnsComplete(t *testing.T) {
 		ctr.cols[i].Add(v)
 		want += v
 	}
-	if got := ctr.Snapshot().Total(); got != want {
+	snap := ctr.Snapshot()
+	if got := snap.Total(); got != want {
 		t.Fatalf("Snapshot().Total() = %#x, want %#x — a kind column is missing from Snapshot or kindCount is stale", got, want)
+	}
+
+	var folded UnitCounters
+	folded.AddKinds(UnitKinds{})
+	if got := folded.Snapshot(); got != (UnitKinds{}) {
+		t.Fatalf("AddKinds(zero) = %+v, want zero", got)
+	}
+	folded.AddKinds(snap)
+	if got := folded.Snapshot(); got != snap {
+		t.Fatalf("AddKinds(snap) = %+v, want %+v", got, snap)
+	}
+	folded.AddKinds(snap)
+	if got := folded.Snapshot().Total(); got != 2*want {
+		t.Fatalf("second AddKinds(snap).Total() = %#x, want %#x", got, 2*want)
+	}
+	folded.Reset()
+	if got := folded.Snapshot(); got != (UnitKinds{}) {
+		t.Fatalf("Reset() left %+v, want zero", got)
+	}
+
+	var rebound Tree
+	rebound.SetUnits(&folded)
+	rebound.countUnits(3, kindLeaf)
+	if got := folded.Snapshot().Leaf; got != 3 {
+		t.Fatalf("SetUnits + countUnits Leaf = %d, want 3", got)
 	}
 }

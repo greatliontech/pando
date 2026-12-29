@@ -242,8 +242,8 @@ func FuzzKeyNeutrality(f *testing.F) {
 					overflowPuts++
 				}
 			}
-			if overflowPuts > 0 && db.Stats().TreeUnitKinds["t"].Overflow < overflowPuts {
-				return fmt.Errorf("overflow units = %d, want at least %d key-extent puts (inlineT=%d)", db.Stats().TreeUnitKinds["t"].Overflow, overflowPuts, inlineT)
+			if overflowPuts > 0 && db.TreeStats().TreeUnitKinds["t"].Overflow < overflowPuts {
+				return fmt.Errorf("overflow units = %d, want at least %d key-extent puts (inlineT=%d)", db.TreeStats().TreeUnitKinds["t"].Overflow, overflowPuts, inlineT)
 			}
 			tr, err := tx.Tree("t")
 			if err != nil {

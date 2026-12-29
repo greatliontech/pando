@@ -651,6 +651,7 @@ func (db *DB) runBatch(batch []*update) {
 			db.coord.PublishCommit(db.p.Meta().Seq)
 			db.notifyWaiters()
 		}
+		db.reconcileAdoptedTreeUnits(db.p, db.p.Root(), db.p.Meta().Seq)
 	}
 	tx.reset(db, db.p, db.p, db.p.Root(), db.p.Meta().Seq)
 	db.saveDefragInto(&db.batchDefragSP)
@@ -701,16 +702,18 @@ func (db *DB) runBatch(batch []*update) {
 				db.notifyFaultWaiters()
 			}
 		} else {
+			seq := db.p.Meta().Seq
 			db.stats.commits.Add(1)
 			db.stats.retiredUnits.Add(retired)
 			db.stats.reusedUnits.Store(db.p.ReusedUnits())
-			db.advanceCatalog(tx, db.p.Meta().Seq)
+			db.commitTreeUnits(tx, seq)
+			db.advanceCatalog(tx, seq)
 			db.p.SnapshotPublish(&db.committed)
 			if tx.skipFaults > 0 {
-				db.recordSkip(db.p.Meta().Seq, tx.skipped)
+				db.recordSkip(seq, tx.skipped)
 			}
 			if db.coord != nil {
-				db.coord.PublishCommit(db.p.Meta().Seq)
+				db.coord.PublishCommit(seq)
 			}
 			db.notifyWaiters()
 		}

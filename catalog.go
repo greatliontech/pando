@@ -683,6 +683,44 @@ func (tx *Tx) resolve(name string) (catEntry, error) {
 	return ent, nil
 }
 
+func buildSeededCatalog(seq uint64, seeded []catNamedEntry) catalog {
+	switch {
+	case len(seeded) == 0:
+		return catalog{seq: seq}
+	case len(seeded) == 1:
+		return catalog{seq: seq, has0: true, name0: seeded[0].name, ent0: seeded[0].ent}
+	case len(seeded) <= 1+catMaxSliceEntries:
+		return catalog{
+			seq:     seq,
+			has0:    true,
+			name0:   seeded[0].name,
+			ent0:    seeded[0].ent,
+			entries: slices.Clone(seeded[1:]),
+		}
+	default:
+		cat := catalog{seq: seq}
+		cat.promoteWithBatch(seeded)
+		return cat
+	}
+}
+
+func (db *DB) verifyAndSeedRegistry(tx *Tx) error {
+	var seeded []catNamedEntry
+	err := walkRegistry(tx.reg(), nil, nil, func(name string, raw []byte) {
+		if ent, _, serr := db.serveRecord(raw); serr == nil {
+			seeded = append(seeded, catNamedEntry{name: name, ent: ent})
+		}
+	})
+	if err != nil {
+		return err
+	}
+	if len(seeded) > 0 {
+		initCat := buildSeededCatalog(tx.seq, seeded)
+		db.cat.CompareAndSwap(nil, &initCat)
+	}
+	return nil
+}
+
 // Trees returns all tree names in half-open [lo, hi) in ascending byte order
 // as seen by tx (reflecting committed state plus tx's own uncommitted creates
 // and drops). A nil lo is unbounded below and a nil hi is unbounded above —
@@ -692,12 +730,11 @@ func (tx *Tx) Trees(lo, hi []byte) ([]string, error) {
 		panic(errReleasedTxMsg)
 	}
 	var names []string
-	err := walkRegistry(tx.reg(), lo, hi, func(name string) error {
+	err := walkRegistry(tx.reg(), lo, hi, func(name string, _ []byte) {
 		if tx.deferRegistry && tx.wasDropped(name) {
-			return nil
+			return
 		}
 		names = append(names, name)
-		return nil
 	})
 	if err != nil {
 		return nil, translateErr(err)
@@ -719,7 +756,7 @@ func (tx *Tx) Trees(lo, hi []byte) ([]string, error) {
 	return names, nil
 }
 
-func walkRegistry(reg *tree.Tree, lo, hi []byte, f func(name string) error) error {
+func walkRegistry(reg *tree.Tree, lo, hi []byte, f func(name string, raw []byte)) error {
 	c := reg.Cursor()
 	var prev []byte
 	prevSet := false
@@ -739,12 +776,11 @@ func walkRegistry(reg *tree.Tree, lo, hi []byte, f func(name string) error) erro
 		}
 		prev = append(prev[:0], k...)
 		prevSet = true
-		if _, err := c.Value(); err != nil {
+		raw, err := c.Value()
+		if err != nil {
 			return err
 		}
-		if err := f(string(k)); err != nil {
-			return err
-		}
+		f(string(k), raw)
 	}
 	return c.Err()
 }

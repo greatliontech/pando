@@ -77,10 +77,11 @@ func assertCatalogInvariants(t catalogTB, db *DB) {
 			}
 			if got.units != nil {
 				db.treeUnitsMu.Lock()
-				wantUnits := db.treeUnits[name]
+				wantEntry := db.treeUnits[name]
 				db.treeUnitsMu.Unlock()
-				if got.units != wantUnits {
-					return fmt.Errorf("catalog units mismatch for %q at seq=%d: got=%p want=%p", name, c.seq, got.units, wantUnits)
+				if got.units != wantEntry.units || wantEntry.liveSeq == 0 {
+					return fmt.Errorf("catalog units mismatch for %q at seq=%d: got=%p want=(%p, liveSeq=%d)",
+						name, c.seq, got.units, wantEntry.units, wantEntry.liveSeq)
 				}
 			}
 			return nil
@@ -408,15 +409,17 @@ func TestCatalogDirtyRegistryRollbackDoesNotPolluteCache(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Reopen cold so db.cat starts nil at seq=1.
+	// Reopen and verify Open pre-seeded db.cat, then clear db.cat to nil so
+	// tx.resolve over a dirty uncommitted registry is exercised from cold state.
 	db, err = Open(path, Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = db.Close() }()
-	if db.cat.Load() != nil {
-		t.Fatalf("expected nil catalog right after Open")
+	if cat := db.cat.Load(); cat == nil || cat.m.Len() != 40 {
+		t.Fatalf("expected Tier-2 pre-seeded catalog right after Open, got %+v", cat)
 	}
+	db.cat.Store(nil)
 
 	boom := errors.New("abort closure")
 	err = db.Update(context.Background(), func(tx *Tx) error {
@@ -1020,12 +1023,17 @@ func TestCatalogConcurrentPublishAndLaggingSnapshotMonotonicity(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Reopen cold so db.cat is nil and concurrent readers race publishCatEntry from 0 -> 96.
+	// Reopen (verifying Open pre-seeded all 96 trees), then clear db.cat to nil
+	// so concurrent readers race publishCatEntry from 0 -> 96.
 	db, err = Open(path, Options{Anchored: true})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = db.Close() }()
+	if seeded := db.cat.Load(); seeded == nil || seeded.m.Len() != nTrees {
+		t.Fatalf("Open did not pre-seed Tier-2 catalog: got %+v, want m.Len=%d", seeded, nTrees)
+	}
+	db.cat.Store(nil)
 
 	const readers = 12
 	var warmWg sync.WaitGroup
@@ -1445,6 +1453,11 @@ func assertTxBackingTailsZeroed(t *testing.T, where string, tx *Tx) {
 			t.Fatalf("%s: tx.created[%d] past len = %q, want empty", where, len(tx.created)+i, s)
 		}
 	}
+	for i, pu := range tx.pendingUnits[len(tx.pendingUnits):cap(tx.pendingUnits)] {
+		if pu != (pendingTreeUnits{}) {
+			t.Fatalf("%s: tx.pendingUnits[%d] past len = %+v, want zero", where, len(tx.pendingUnits)+i, pu)
+		}
+	}
 	for i, kv := range tx.folded[len(tx.folded):cap(tx.folded)] {
 		if kv != (catNamedEntry{}) {
 			t.Fatalf("%s: tx.folded[%d] past len = %+v, want zero", where, len(tx.folded)+i, kv)
@@ -1524,6 +1537,8 @@ func TestCatalogTxSliceTailZeroedAcrossReleaseAndRestore(t *testing.T) {
 		// and a smaller snap() so all 5 slice tails shrink before release().
 		tx.created = append(tx.created, "eph-1", "eph-2", "eph-3")
 		tx.dropped = append(tx.dropped, "tz-090", "tz-091")
+		_ = tx.pendingUnitCounter("eph-1", true)
+		_ = tx.pendingUnitCounter("eph-2", false)
 		tx.restore(sp0)
 		assertTxBackingTailsZeroed(t, "post-restore", tx)
 		for i := 1; i < 6; i++ {
@@ -1719,4 +1734,236 @@ func TestLayoutTableMatchesNodeTypes(t *testing.T) {
 	if !slices.Equal(gotBranches, sortedWantBranches) {
 		t.Fatalf("branch types = %x, want %x", gotBranches, sortedWantBranches)
 	}
+}
+
+// TestOpenBulkSeedsCatalogAcrossTiersAndCorruptRecord verifies that Open
+// bulk-seeds db.cat across 0, 1 (Tier 0), 16/32 (Tier 1), and 33/128 (Tier 2)
+// trees (including ReadOnly and CrossProcess ErrReadersFull fallback), serving
+// the very first post-Open View lookup at 0 allocs/call without publishCatEntry
+// cold misses while skipping damaged RegRecords so healthy siblings open from
+// db.cat and the damaged tree still fails lazily with ErrCorrupt.
+func TestOpenBulkSeedsCatalogAcrossTiersAndCorruptRecord(t *testing.T) {
+	if empty := buildSeededCatalog(7, nil); !empty.empty() || empty.seq != 7 {
+		t.Fatalf("buildSeededCatalog(empty) = %+v, want empty at seq 7", empty)
+	}
+
+	for _, nTrees := range []int{0, 1, 16, 32, 33, 128} {
+		t.Run(fmt.Sprintf("trees=%d", nTrees), func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "seed.pando")
+			db, err := Create(path, Options{}, func(tx *Tx) error {
+				for i := range nTrees {
+					cfg := TreeConfig{
+						Leaf:        LeafLayout(i % 2),
+						Branch:      BranchLayout(i % 3),
+						SuffixWidth: (i % 4) * 2,
+					}
+					tr, cerr := tx.CreateTree(fmt.Sprintf("t-%03d", i), cfg)
+					if cerr != nil {
+						return cerr
+					}
+					if perr := tr.Put([]byte("k00000000"), fmt.Appendf(nil, "v-%03d", i)); perr != nil {
+						return perr
+					}
+				}
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			for _, ro := range []bool{false, true} {
+				reopened, err := Open(path, Options{ReadOnly: ro})
+				if err != nil {
+					t.Fatalf("Open(ReadOnly=%v): %v", ro, err)
+				}
+				cat := reopened.cat.Load()
+				switch {
+				case nTrees == 0:
+					if cat != nil {
+						_ = reopened.Close()
+						t.Fatalf("nTrees=0 expected nil catalog, got %+v", cat)
+					}
+				case nTrees == 1:
+					if cat == nil || !cat.has0 || len(cat.entries) != 0 || cat.m.Len() != 0 {
+						_ = reopened.Close()
+						t.Fatalf("nTrees=1 expected Tier 0 catalog, got %+v", cat)
+					}
+				case nTrees <= 32:
+					if cat == nil || !cat.has0 || len(cat.entries) != nTrees-1 || cat.m.Len() != 0 {
+						_ = reopened.Close()
+						t.Fatalf("nTrees=%d expected Tier 1 catalog, got %+v", nTrees, cat)
+					}
+				default:
+					if cat == nil || cat.has0 || cat.entries != nil || cat.m.Len() != nTrees {
+						_ = reopened.Close()
+						t.Fatalf("nTrees=%d expected Tier 2 catalog, got %+v", nTrees, cat)
+					}
+				}
+				assertCatalogInvariants(t, reopened)
+
+				if nTrees > 0 && !freshHandles {
+					// Pre-warm viewPool's *Tx and single handle slot on tree 0 when nTrees > 1,
+					// then verify looking up probeName over the pre-seeded catalog allocates
+					// 0 allocs/op and leaves the db.cat pointer unchanged (zero publishCatEntry
+					// CAS allocations) across both read-write and ReadOnly opens.
+					catBefore := reopened.cat.Load()
+					key := []byte("k00000000")
+					probeTree := func(name string) error {
+						return reopened.View(func(tx *Tx) error {
+							tr, terr := tx.Tree(name)
+							if terr != nil {
+								return terr
+							}
+							v, ok, gerr := tr.Get(key)
+							if gerr != nil || !ok || len(v) == 0 {
+								return fmt.Errorf("get %s: (%v, %v)", name, ok, gerr)
+							}
+							return nil
+						})
+					}
+					if nTrees > 1 {
+						if verr := probeTree("t-000"); verr != nil {
+							_ = reopened.Close()
+							t.Fatal(verr)
+						}
+					}
+					probeName := fmt.Sprintf("t-%03d", nTrees-1)
+					allocs := testing.AllocsPerRun(50, func() {
+						if verr := probeTree(probeName); verr != nil {
+							t.Fatal(verr)
+						}
+					})
+					if allocs != 0 {
+						_ = reopened.Close()
+						t.Fatalf("ReadOnly=%v View over pre-seeded catalog allocated %v allocs/op, want 0", ro, allocs)
+					}
+					if reopened.cat.Load() != catBefore {
+						_ = reopened.Close()
+						t.Fatalf("ReadOnly=%v View replaced pre-seeded catalog pointer via cold publishCatEntry", ro)
+					}
+				}
+				if err := reopened.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
+	}
+
+	// CrossProcess ErrReadersFull fallback during Open must also bulk-seed db.cat.
+	t.Run("crossproc-readers-full-fallback", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "cp-seed.pando")
+		cpOpt := Options{CrossProcess: &CrossProcessOptions{MaxReaders: 1}}
+		h1, err := Create(path, cpOpt, func(tx *Tx) error {
+			for i := range 8 {
+				tr, cerr := tx.CreateTree(fmt.Sprintf("cp-%02d", i), TreeConfig{})
+				if cerr != nil {
+					return cerr
+				}
+				if perr := tr.Put([]byte("k"), []byte("v")); perr != nil {
+					return perr
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer h1.Close()
+
+		// Occupy the single reader slot so h2's Open hits ErrReadersFull and uses the writer fallback.
+		sn, err := h1.Snapshot()
+		if err != nil {
+			t.Fatal(err)
+		}
+		h2, err := Open(path, cpOpt)
+		_ = sn.Close()
+		if err != nil {
+			t.Fatalf("Open under ErrReadersFull fallback: %v", err)
+		}
+		defer h2.Close()
+		if cat := h2.cat.Load(); cat == nil || !cat.has0 || len(cat.entries) != 7 {
+			t.Fatalf("CrossProcess fallback Open did not seed Tier-1 catalog: %+v", cat)
+		}
+		assertCatalogInvariants(t, h2)
+	})
+
+	// NoChecksums store with one corrupted 16-byte RegRecord and healthy siblings:
+	// Open succeeds, pre-seeds every healthy sibling into db.cat, and still fails
+	// lazily with ErrCorrupt when the damaged tree itself is opened.
+	t.Run("corrupt-record-skipped-healthy-siblings-seeded", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "corrupt-rec.pando")
+		opt := Options{NoChecksums: true}
+		const nTrees = 40
+		const badName = "t-017"
+		db, err := Create(path, opt, func(tx *Tx) error {
+			for i := range nTrees {
+				name := fmt.Sprintf("t-%03d", i)
+				tr, cerr := tx.CreateTree(name, TreeConfig{})
+				if cerr != nil {
+					return cerr
+				}
+				if perr := tr.Put([]byte("k"), fmt.Appendf(nil, "val-%03d", i)); perr != nil {
+					return perr
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Overwrite badName's 16-byte registry value in a separate commit without
+		// opening badName's handle (otherwise flushRegistry would re-encode badName).
+		if err := db.Update(context.Background(), func(tx *Tx) error {
+			bad := tree.RegRecord{GroupTarget: 16, LeafType: 0xFF, BranchType: node.PageBranchPlain}
+			return tx.reg().Put([]byte(badName), tree.EncodeRegRecord(bad))
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		reopened, err := Open(path, opt)
+		if err != nil {
+			t.Fatalf("Open refused store with one corrupt RegRecord: %v", err)
+		}
+		defer reopened.Close()
+
+		cat := reopened.cat.Load()
+		if cat == nil || cat.m.Len() != nTrees-1 {
+			t.Fatalf("expected %d healthy siblings seeded into Tier-2 catalog, got %+v", nTrees-1, cat)
+		}
+		if cat.lookup(badName) != nil {
+			t.Fatalf("corrupt record %q was seeded into db.cat", badName)
+		}
+		catPtrBefore := reopened.cat.Load()
+		if err := reopened.View(func(tx *Tx) error {
+			for i := range nTrees {
+				name := fmt.Sprintf("t-%03d", i)
+				tr, terr := tx.Tree(name)
+				if name == badName {
+					if !errors.Is(terr, ErrCorrupt) {
+						return fmt.Errorf("Tree(%q) err = %v, want ErrCorrupt", badName, terr)
+					}
+					continue
+				}
+				if terr != nil {
+					return fmt.Errorf("healthy sibling Tree(%q): %w", name, terr)
+				}
+				v, ok, gerr := tr.Get([]byte("k"))
+				if gerr != nil || !ok || string(v) != fmt.Sprintf("val-%03d", i) {
+					return fmt.Errorf("healthy sibling %q Get = (%q, %v, %v)", name, v, ok, gerr)
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if reopened.cat.Load() != catPtrBefore {
+			t.Fatal("healthy sibling lookups unexpectedly replaced pre-seeded catalog")
+		}
+	})
 }
