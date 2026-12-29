@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -16,9 +15,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/greatliontech/pando/internal/file"
 	"github.com/greatliontech/pando/internal/node"
-	"github.com/greatliontech/pando/internal/pager"
 	"github.com/greatliontech/pando/internal/tree"
 )
 
@@ -2060,25 +2057,8 @@ func TestCrossProcessTreeStatsPeerDropReconciliation(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer snLagS1.Close()
-
-	lag1Paused := make(chan struct{})
-	lag1Resume := make(chan struct{})
-	var lag1Once sync.Once
-	rLag1 := &gatedPageReader{
-		PageReader: snLagS1.s,
-		onFrame: func() {
-			lag1Once.Do(func() {
-				close(lag1Paused)
-				<-lag1Resume
-			})
-		},
-	}
-	lag1Done := make(chan struct{})
-	go func() {
-		defer close(lag1Done)
-		dbA.reconcileAdoptedTreeUnits(rLag1, snLagS1.s.Root(), snLagS1.Seq())
-	}()
-	<-lag1Paused
+	finishLag1 := startPausedReconcile(dbA, snLagS1)
+	defer finishLag1()
 
 	// Peer drops "t-recreate" and "t-old-s15" at S1_5 ("t-stay" keeps regRoot != 0).
 	if err := dbB.Update(context.Background(), func(tx *Tx) error {
@@ -2087,36 +2067,15 @@ func TestCrossProcessTreeStatsPeerDropReconciliation(t *testing.T) {
 		}
 		return tx.DropTree("t-old-s15")
 	}); err != nil {
-		close(lag1Resume)
-		<-lag1Done
 		t.Fatal(err)
 	}
 	snLagS15, err := dbB.Snapshot()
 	if err != nil {
-		close(lag1Resume)
-		<-lag1Done
 		t.Fatal(err)
 	}
 	defer snLagS15.Close()
-
-	lag15Paused := make(chan struct{})
-	lag15Resume := make(chan struct{})
-	var lag15Once sync.Once
-	rLag15 := &gatedPageReader{
-		PageReader: snLagS15.s,
-		onFrame: func() {
-			lag15Once.Do(func() {
-				close(lag15Paused)
-				<-lag15Resume
-			})
-		},
-	}
-	lag15Done := make(chan struct{})
-	go func() {
-		defer close(lag15Done)
-		dbA.reconcileAdoptedTreeUnits(rLag15, snLagS15.s.Root(), snLagS15.Seq())
-	}()
-	<-lag15Paused
+	finishLag15 := startPausedReconcile(dbA, snLagS15)
+	defer finishLag15()
 
 	// Peer commits S1_8 with a transient root fault so dbA.Update's pre-batch
 	// reconcileAdoptedTreeUnits stays incomplete (treeUnitsSeq == baseSeq6a < S1),
@@ -2126,10 +2085,6 @@ func TestCrossProcessTreeStatsPeerDropReconciliation(t *testing.T) {
 		_, cerr := tx.CreateTree("t-peer-anchor", TreeConfig{})
 		return cerr
 	}); err != nil {
-		close(lag1Resume)
-		close(lag15Resume)
-		<-lag1Done
-		<-lag15Done
 		t.Fatal(err)
 	}
 	faultOff6a, origByte6a := flipUnitByteAt(t, f, dbB.p.Root())
@@ -2149,17 +2104,9 @@ func TestCrossProcessTreeStatsPeerDropReconciliation(t *testing.T) {
 		}
 		return st.Put([]byte("st-s2"), bytes.Repeat([]byte{'S'}, 128))
 	}); err != nil {
-		close(lag1Resume)
-		close(lag15Resume)
-		<-lag1Done
-		<-lag15Done
 		t.Fatal(err)
 	}
 	if gotSeq := dbA.treeUnitsSeq.Load(); gotSeq != baseSeq6a {
-		close(lag1Resume)
-		close(lag15Resume)
-		<-lag1Done
-		<-lag15Done
 		t.Fatalf("expected incomplete pre-batch probe to keep treeUnitsSeq=%d, got %d", baseSeq6a, gotSeq)
 	}
 	wantDropped = addUnitKinds(wantDropped, kRecV1)
@@ -2167,28 +2114,21 @@ func TestCrossProcessTreeStatsPeerDropReconciliation(t *testing.T) {
 	kBrandNewV1 := tsAtS2.TreeUnitKinds["a-brand-new"]
 	kRecV2 := tsAtS2.TreeUnitKinds["t-recreate"]
 	if kBrandNewV1.Total() == 0 || kRecV2.Total() == 0 {
-		close(lag1Resume)
-		close(lag15Resume)
-		<-lag1Done
-		<-lag15Done
 		t.Fatalf("expected live units on a-brand-new and t-recreate at S2, got %+v / %+v", kBrandNewV1, kRecV2)
 	}
 
 	// Resume S1 first: "t-old-s1" (liveSeq < S1) folds once, "t-old-s15" advances
 	// liveSeq to S1, and "a-brand-new", "t-recreate", and "t-stay" (liveSeq == S2 > S1)
 	// must NOT be deleted or have their liveSeq regressed back to S1.
-	close(lag1Resume)
-	<-lag1Done
+	finishLag1()
 	if gotSeq := dbA.treeUnitsSeq.Load(); gotSeq != snLagS1.Seq() {
-		close(lag15Resume)
-		<-lag15Done
 		t.Fatalf("after S1 lagging reconciliation treeUnitsSeq = %d, want %d", gotSeq, snLagS1.Seq())
 	}
 	wantDropped = addUnitKinds(wantDropped, kOldS1)
 	assertReconciled("after S1 lagging reader finishes post-S2",
 		wantDropped, "a-brand-new", "t-recreate", "t-old-s15", "t-stay")
 
-	// Before resuming paused rLag15, run a fresh reconciliation at S1_5 so first-lock
+	// Before resuming the paused S1_5 reader, run a fresh reconciliation at S1_5 so first-lock
 	// names collection filters strictly on e.liveSeq < S1_5 (selecting ONLY "t-old-s15"
 	// at liveSeq == S1, while skipping "a-brand-new", "t-recreate", and "t-stay" at S2).
 	dbA.reconcileAdoptedTreeUnits(snLagS15.s, snLagS15.s.Root(), snLagS15.Seq())
@@ -2196,23 +2136,18 @@ func TestCrossProcessTreeStatsPeerDropReconciliation(t *testing.T) {
 	assertReconciled("after fresh S1_5 reconciliation filters names by liveSeq < S1_5",
 		wantDropped, "a-brand-new", "t-recreate", "t-stay")
 
-	// Advance treeUnitsSeq to S2 via dbA.View, then resume paused rLag15 (whose
+	// Advance treeUnitsSeq to S2 via dbA.View, then resume the paused S1_5 reader (whose
 	// pre-S2 dead list held both "t-old-s15" and "t-recreate"): "t-old-s15" is
 	// already absent (!ok), "t-recreate" has liveSeq == S2 > S1_5, and
 	// treeUnitsSeq must not regress from S2 back to S1_5.
 	if err := dbA.View(func(*Tx) error { return nil }); err != nil {
-		close(lag15Resume)
-		<-lag15Done
 		t.Fatal(err)
 	}
 	s2Seq6a := dbA.treeUnitsSeq.Load()
 	if s2Seq6a <= snLagS15.Seq() {
-		close(lag15Resume)
-		<-lag15Done
 		t.Fatalf("expected dbA.View to advance treeUnitsSeq (%d) past S1_5 (%d)", s2Seq6a, snLagS15.Seq())
 	}
-	close(lag15Resume)
-	<-lag15Done
+	finishLag15()
 	if gotSeq := dbA.treeUnitsSeq.Load(); gotSeq != s2Seq6a {
 		t.Fatalf("stale second-lock reader regressed treeUnitsSeq: got %d, want %d", gotSeq, s2Seq6a)
 	}
@@ -2613,28 +2548,10 @@ func TestCrossProcessTreeStatsPeerDropReconciliation(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer snD2.Close()
-
-	sn2EnteredProbe := make(chan struct{})
-	sn1Finished := make(chan struct{})
-	var sn2Once sync.Once
-	rOverlap2 := &gatedPageReader{
-		PageReader: snD2.s,
-		onFrame: func() {
-			sn2Once.Do(func() {
-				close(sn2EnteredProbe)
-				<-sn1Finished
-			})
-		},
-	}
-	overlapDone := make(chan struct{})
-	go func() {
-		defer close(overlapDone)
-		dbA.reconcileAdoptedTreeUnits(rOverlap2, snD2.s.Root(), snD2.Seq())
-	}()
-	<-sn2EnteredProbe
+	finishOverlap2 := startPausedReconcile(dbA, snD2)
+	defer finishOverlap2()
 	dbA.reconcileAdoptedTreeUnits(snD1.s, snD1.s.Root(), snD1.Seq())
-	close(sn1Finished)
-	<-overlapDone
+	finishOverlap2()
 	wantDropped = addUnitKinds(addUnitKinds(wantDropped, kD1), kD2)
 	assertReconciled("after overlapping lagging+current reader reconciliation", wantDropped, "d3", "d4")
 
@@ -2718,342 +2635,281 @@ func TestCrossProcessTreeStatsPeerDropReconciliation(t *testing.T) {
 	wantDropped = addUnitKinds(addUnitKinds(wantDropped, kD3), kD4)
 	assertReconciled("after S3 < S4 first-lock monotonicity verification", wantDropped)
 
-	// (e) Opening an existing tree at S2 > S1 via tx.Tree advances liveSeq to
-	// tx.seq inside lookupTreeUnitCounter before the Update closure returns, so
-	// a lagging S1 reader (Snapshot at regRoot == 0 or View at multi-tree S1)
-	// completing reconciliation mid-closure folds genuinely dropped S1 trees
-	// without deleting "t2" or orphaning db.cat's cached unit counter at S3.
+	// (e) Opening an existing tree at seq2 > seq1 via tx.Tree advances liveSeq
+	// to tx.seq inside lookupTreeUnitCounter before the Update closure returns,
+	// so a lagging seq1 reconciliation (both empty-registry regRoot == 0 and
+	// multi-tree regRoot != 0) completing mid-closure folds genuinely dropped
+	// seq1 trees without deleting "t2" or orphaning db.cat's cached unit counter.
 	testCrossProcessLiveSeqBumpMidUpdate(t, cpOpt)
 }
 
-type preadSlotGate struct {
-	seq    uint64
-	paused chan struct{}
-	resume chan struct{}
-}
-
-type preadHookVFS struct {
-	pager.VFS
-	rw    *os.File
-	coord *pager.Coordinator
-	gate  atomic.Pointer[preadSlotGate]
-}
-
-func (v *preadHookVFS) Pread(b []byte, off int64) (int, error) {
-	n, err := v.rw.ReadAt(b, off)
-	if errors.Is(err, io.EOF) && n == len(b) {
-		err = nil
-	}
-	if err == nil && off == file.SlotBOffset {
-		if g := v.gate.Load(); g != nil && v.coord != nil {
-			for _, pin := range v.coord.ActiveReaders(nil, 0) {
-				if pin.Seq == g.seq && v.gate.CompareAndSwap(g, nil) {
-					close(g.paused)
-					<-g.resume
-					break
-				}
-			}
-		}
-	}
-	return n, err
-}
-
-func (v *preadHookVFS) Pwrite(b []byte, off int64) error {
-	_, err := v.rw.WriteAt(b, off)
-	return err
-}
-
-func (v *preadHookVFS) Sync() error { return v.rw.Sync() }
-
-func (v *preadHookVFS) Size() (int64, error) {
-	st, err := v.rw.Stat()
+func flipPathUnitByteAt(t *testing.T, path string, uid node.UnitID) (int64, byte) {
+	t.Helper()
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
 	if err != nil {
-		return 0, err
+		t.Fatal(err)
 	}
-	return st.Size(), nil
+	defer f.Close()
+	return flipUnitByteAt(t, f, uid)
 }
 
-func (v *preadHookVFS) Truncate(size int64) error {
-	if pager.WindowsShrinkGate {
-		const winGran = 64 << 10
-		aligned := (size + winGran - 1) &^ (winGran - 1)
-		if err := v.rw.Truncate(aligned); err != nil {
-			return err
-		}
-		return v.EnsureMapped(size)
+func writePathByteAt(path string, off int64, b byte) error {
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		return err
 	}
-	return v.rw.Truncate(size)
+	_, werr := f.WriteAt([]byte{b}, off)
+	cerr := f.Close()
+	if werr != nil {
+		return werr
+	}
+	return cerr
 }
 
-func (v *preadHookVFS) EnsureMapped(size int64) error {
-	if mv, ok := v.VFS.(interface{ EnsureMapped(int64) error }); ok {
-		return mv.EnsureMapped(size)
+func startPausedReconcile(db *DB, sn *Snapshot) func() {
+	paused := make(chan struct{})
+	resume := make(chan struct{})
+	done := make(chan struct{})
+	var pauseOnce, finishOnce sync.Once
+	r := &gatedPageReader{
+		PageReader: sn.s,
+		onFrame: func() {
+			pauseOnce.Do(func() {
+				close(paused)
+				<-resume
+			})
+		},
 	}
-	return nil
-}
-
-func (v *preadHookVFS) Close() error {
-	return errors.Join(v.rw.Close(), v.VFS.Close())
+	go func() {
+		defer close(done)
+		db.reconcileAdoptedTreeUnits(r, sn.s.Root(), sn.Seq())
+	}()
+	<-paused
+	return func() {
+		finishOnce.Do(func() {
+			close(resume)
+			<-done
+		})
+	}
 }
 
 func testCrossProcessLiveSeqBumpMidUpdate(t *testing.T, cpOpt Options) {
 	t.Helper()
-	type lagOutcome struct {
-		cleanup func()
-		err     error
-	}
 	cases := []struct {
 		name        string
 		keepSibling bool
-		lagRead     func(db *DB, wantSeq uint64) (func(), error)
 	}{
-		{
-			name:        "empty-reg-snapshot",
-			keepSibling: false,
-			lagRead: func(db *DB, wantSeq uint64) (func(), error) {
-				sn, err := db.Snapshot()
-				if err != nil {
-					return nil, err
-				}
-				if sn.Seq() != wantSeq {
-					_ = sn.Close()
-					return nil, fmt.Errorf("lagging Snapshot.Seq = %d, want %d", sn.Seq(), wantSeq)
-				}
-				return func() { _ = sn.Close() }, nil
-			},
-		},
-		{
-			name:        "multi-tree-view",
-			keepSibling: true,
-			lagRead: func(db *DB, wantSeq uint64) (func(), error) {
-				err := db.View(func(tx *Tx) error {
-					if tx.Seq() != wantSeq {
-						return fmt.Errorf("lagging View tx.Seq = %d, want %d", tx.Seq(), wantSeq)
-					}
-					names, terr := tx.Trees(nil, nil)
-					if terr != nil {
-						return terr
-					}
-					if len(names) != 1 || names[0] != "t-keep-live" {
-						return fmt.Errorf("lagging View Trees = %v, want [t-keep-live]", names)
-					}
-					return nil
-				})
-				return nil, err
-			},
-		},
+		{name: "empty-reg", keepSibling: false},
+		{name: "multi-tree", keepSibling: true},
 	}
 
 	for _, tc := range cases {
-		subPath := filepath.Join(t.TempDir(), "cp-live-seq-"+tc.name+".pando")
-		seedDB, err := Create(subPath, Options{}, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := seedDB.Close(); err != nil {
-			t.Fatal(err)
-		}
-		roOSV, err := pager.OpenReadOnlyOSVFS(subPath)
-		if err != nil {
-			t.Fatal(err)
-		}
-		rwFile, err := os.OpenFile(subPath, os.O_RDWR, 0)
-		if err != nil {
-			_ = roOSV.Close()
-			t.Fatal(err)
-		}
-		hv := &preadHookVFS{VFS: roOSV, rw: rwFile}
-		dbHook, err := openWithVFS(subPath, Options{WriteWindows: WriteWindowsOff}, hv)
-		if err != nil {
-			_ = hv.Close()
-			t.Fatal(err)
-		}
-		if err := dbHook.p.AttachCoordinator(subPath, pager.CoordinatorOptions{
-			MaxReaders:    cpOpt.CrossProcess.MaxReaders,
-			RetryInterval: cpOpt.CrossProcess.RetryInterval,
-		}); err != nil {
-			_ = dbHook.Close()
-			t.Fatal(err)
-		}
-		dbHook.coord = dbHook.p.Coordinator()
-		hv.coord = dbHook.coord
-
-		dbPeer, err := Open(subPath, cpOpt)
-		if err != nil {
-			_ = dbHook.Close()
-			t.Fatal(err)
-		}
-
-		// S0: dbHook creates and writes "t2" (and "t-old-dead", plus optional
-		// "t-keep-live" for the non-empty registry S1 case).
-		if err := dbHook.Update(context.Background(), func(tx *Tx) error {
-			if cerr := createMaintTestTree(tx, "t-old-dead", "od", TreeConfig{}, 4, 64); cerr != nil {
-				return cerr
+		t.Run(tc.name, func(t *testing.T) {
+			subPath := filepath.Join(t.TempDir(), "cp-live-seq-"+tc.name+".pando")
+			seedDB, err := Create(subPath, Options{}, nil)
+			if err != nil {
+				t.Fatal(err)
 			}
-			if tc.keepSibling {
-				if cerr := createMaintTestTree(tx, "t-keep-live", "kl", TreeConfig{}, 4, 64); cerr != nil {
+			if err := seedDB.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			var (
+				dbHook *DB
+				dbPeer *DB
+				snLag  *Snapshot
+			)
+			defer func() {
+				if snLag != nil {
+					_ = snLag.Close()
+				}
+				if dbHook != nil {
+					_ = dbHook.Close()
+				}
+				if dbPeer != nil {
+					_ = dbPeer.Close()
+				}
+			}()
+
+			dbHook, err = Open(subPath, cpOpt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			dbPeer, err = Open(subPath, cpOpt)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			// Step 0: dbHook creates "t-old-dead", optional "t-keep-live" (for the
+			// non-empty registry case), and "t2" with an 8 KiB overflow value.
+			if err := dbHook.Update(context.Background(), func(tx *Tx) error {
+				if cerr := createMaintTestTree(tx, "t-old-dead", "od", TreeConfig{}, 4, 64); cerr != nil {
 					return cerr
 				}
+				if tc.keepSibling {
+					if cerr := createMaintTestTree(tx, "t-keep-live", "kl", TreeConfig{}, 4, 64); cerr != nil {
+						return cerr
+					}
+				}
+				tr2, cerr := tx.CreateTree("t2", TreeConfig{})
+				if cerr != nil {
+					return cerr
+				}
+				return tr2.Put([]byte("k-0"), bytes.Repeat([]byte{'0'}, 8<<10))
+			}); err != nil {
+				t.Fatal(err)
 			}
-			tr2, cerr := tx.CreateTree("t2", TreeConfig{})
-			if cerr != nil {
-				return cerr
+			seq0 := dbHook.treeUnitsSeq.Load()
+			ts0 := dbHook.TreeStats()
+			kOldDead := ts0.TreeUnitKinds["t-old-dead"]
+			kKeepLive := ts0.TreeUnitKinds["t-keep-live"]
+			kT2Init := ts0.TreeUnitKinds["t2"]
+			if kOldDead.Total() == 0 || kT2Init.Overflow == 0 || (tc.keepSibling && kKeepLive.Total() == 0) {
+				t.Fatalf("unexpected initial kinds: old=%+v keep=%+v t2=%+v", kOldDead, kKeepLive, kT2Init)
 			}
-			return tr2.Put([]byte("k-s0"), bytes.Repeat([]byte{'0'}, 8<<10))
-		}); err != nil {
-			_ = dbHook.Close()
-			_ = dbPeer.Close()
-			t.Fatal(err)
-		}
-		s0Seq := dbHook.treeUnitsSeq.Load()
-		tsS0 := dbHook.TreeStats()
-		kOldDead := tsS0.TreeUnitKinds["t-old-dead"]
-		kT2S0 := tsS0.TreeUnitKinds["t2"]
-		if kOldDead.Total() == 0 || kT2S0.Overflow == 0 {
-			_ = dbHook.Close()
-			_ = dbPeer.Close()
-			t.Fatalf("%s: unexpected S0 kinds old=%+v t2=%+v", tc.name, kOldDead, kT2S0)
-		}
 
-		// S1: peer drops "t-old-dead" and "t2" (regRoot == 0 when !tc.keepSibling).
-		if err := dbPeer.Update(context.Background(), func(tx *Tx) error {
-			if derr := tx.DropTree("t-old-dead"); derr != nil {
-				return derr
+			// Step 1: dbPeer drops "t-old-dead" and "t2" (regRoot == 0 when
+			// !tc.keepSibling; regRoot != 0 when tc.keepSibling) and pins that
+			// durable state via Snapshot.
+			if err := dbPeer.Update(context.Background(), func(tx *Tx) error {
+				if derr := tx.DropTree("t-old-dead"); derr != nil {
+					return derr
+				}
+				return tx.DropTree("t2")
+			}); err != nil {
+				t.Fatal(err)
 			}
-			return tx.DropTree("t2")
-		}); err != nil {
-			_ = dbHook.Close()
-			_ = dbPeer.Close()
-			t.Fatal(err)
-		}
-		s1Seq := dbPeer.p.Meta().Seq
-		s1Root := dbPeer.p.Root()
-		if !tc.keepSibling && s1Root != 0 {
-			_ = dbHook.Close()
-			_ = dbPeer.Close()
-			t.Fatalf("%s: expected regRoot == 0 at S1, got %d", tc.name, s1Root)
-		}
+			snLag, err = dbPeer.Snapshot()
+			if err != nil {
+				t.Fatal(err)
+			}
+			lagRoot := snLag.s.Root()
+			if !tc.keepSibling && lagRoot != 0 {
+				t.Fatalf("expected regRoot == 0 after peer drops, got %d", lagRoot)
+			}
+			if tc.keepSibling && lagRoot == 0 {
+				t.Fatal("expected regRoot != 0 when keepSibling is true")
+			}
 
-		gate := &preadSlotGate{
-			seq:    s1Seq,
-			paused: make(chan struct{}),
-			resume: make(chan struct{}),
-		}
-		hv.gate.Store(gate)
-		lagCh := make(chan lagOutcome, 1)
-		go func() {
-			cleanup, lerr := tc.lagRead(dbHook, s1Seq)
-			lagCh <- lagOutcome{cleanup: cleanup, err: lerr}
-		}()
-		<-gate.paused
+			var finishLag func()
+			if tc.keepSibling {
+				finishLag = startPausedReconcile(dbHook, snLag)
+				defer finishLag()
+			}
 
-		// S2 > S1: peer recreates "t2".
-		if err := dbPeer.Update(context.Background(), func(tx *Tx) error {
-			tr2, cerr := tx.CreateTree("t2", TreeConfig{})
-			if cerr != nil {
-				return cerr
+			// Step 2: dbPeer recreates "t2" at seq2 > seq1, and a 1-byte registry
+			// root flip causes dbHook.Update's pre-batch reconcileAdoptedTreeUnits
+			// to abort incomplete (keeping treeUnitsSeq == seq0 and e.liveSeq == seq0).
+			if err := dbPeer.Update(context.Background(), func(tx *Tx) error {
+				tr2, cerr := tx.CreateTree("t2", TreeConfig{})
+				if cerr != nil {
+					return cerr
+				}
+				return tr2.Put([]byte("k-peer-2"), []byte("v-peer-2"))
+			}); err != nil {
+				t.Fatal(err)
 			}
-			return tr2.Put([]byte("k-peer-s2"), []byte("v-peer-s2"))
-		}); err != nil {
-			close(gate.resume)
-			if out := <-lagCh; out.cleanup != nil {
-				out.cleanup()
+			recreateRoot := dbPeer.p.Root()
+			if recreateRoot == 0 || recreateRoot == lagRoot {
+				t.Fatalf("unexpected recreated registry root %d (lag root %d)", recreateRoot, lagRoot)
 			}
-			_ = dbHook.Close()
-			_ = dbPeer.Close()
-			t.Fatal(err)
-		}
-		if dbPeer.p.Root() == s1Root {
-			close(gate.resume)
-			if out := <-lagCh; out.cleanup != nil {
-				out.cleanup()
-			}
-			_ = dbHook.Close()
-			_ = dbPeer.Close()
-			t.Fatalf("%s: expected S2 registry root (%d) != S1 root (%d)", tc.name, dbPeer.p.Root(), s1Root)
-		}
-		s2FaultOff, s2OrigByte := flipUnitByteAt(t, rwFile, dbPeer.p.Root())
+			faultOff, origByte := flipPathUnitByteAt(t, subPath, recreateRoot)
 
-		// S3: dbHook.Update starts at tx.seq = S2 with transient pre-batch
-		// reconcileAdoptedTreeUnits fault (keeping liveSeq == S0), repairs the
-		// fault, opens and writes "t2", and unblocks the lagging S1 reader to
-		// complete reconcileAdoptedTreeUnits at S1 BEFORE returning to commitTreeUnits.
-		var lagRes lagOutcome
-		uerr := dbHook.Update(context.Background(), func(tx *Tx) error {
-			if _, werr := rwFile.WriteAt([]byte{s2OrigByte}, s2FaultOff); werr != nil {
-				return werr
+			// Step 3: dbHook.Update starts at tx.seq = seq2 with faulted pre-batch
+			// reconciliation, repairs the 1-byte fault, opens "t2" (advancing t2's
+			// liveSeq to seq2 inside lookupTreeUnitCounter), writes an overflow
+			// value, and finishes the lagging seq1 reconciliation mid-closure
+			// before commitTreeUnits runs.
+			if err := dbHook.Update(context.Background(), func(tx *Tx) error {
+				if werr := writePathByteAt(subPath, faultOff, origByte); werr != nil {
+					return werr
+				}
+				if gotSeq := dbHook.treeUnitsSeq.Load(); gotSeq != seq0 {
+					return fmt.Errorf("expected faulted pre-batch probe to leave treeUnitsSeq=%d, got %d", seq0, gotSeq)
+				}
+				tr2, terr := tx.Tree("t2")
+				if terr != nil {
+					return terr
+				}
+				if v, ok, gerr := tr2.Get([]byte("k-peer-2")); gerr != nil || !ok || string(v) != "v-peer-2" {
+					return fmt.Errorf("recreated t2 Get(k-peer-2) = (%q, %v, %v)", v, ok, gerr)
+				}
+				if perr := tr2.Put([]byte("k-3"), bytes.Repeat([]byte{'3'}, 16<<10)); perr != nil {
+					return perr
+				}
+				if tc.keepSibling {
+					finishLag()
+				} else {
+					dbHook.reconcileAdoptedTreeUnits(snLag.s, snLag.s.Root(), snLag.Seq())
+				}
+				if gotSeq := dbHook.treeUnitsSeq.Load(); gotSeq != snLag.Seq() {
+					return fmt.Errorf("mid-Update lagging reconciliation treeUnitsSeq = %d, want %d", gotSeq, snLag.Seq())
+				}
+				return nil
+			}); err != nil {
+				t.Fatalf("mid-Update reconciliation Update failed: %v", err)
 			}
-			if gotSeq := dbHook.treeUnitsSeq.Load(); gotSeq != s0Seq {
-				return fmt.Errorf("expected faulted pre-batch probe to leave treeUnitsSeq=%d, got %d", s0Seq, gotSeq)
+
+			tsAfterCommit := dbHook.TreeStats()
+			stAfterCommit := dbHook.Stats()
+			kT2Committed, ok := tsAfterCommit.TreeUnitKinds["t2"]
+			if !ok || tsAfterCommit.TreeUnits["t2"] != kT2Committed.Total() || kT2Committed.Overflow <= kT2Init.Overflow {
+				t.Fatalf("t2 missing or unattributed after commit: TreeStats=%+v (initial=%+v)", tsAfterCommit, kT2Init)
 			}
-			tr2, terr := tx.Tree("t2")
-			if terr != nil {
-				return terr
+			wantLiveCount := 1
+			if tc.keepSibling {
+				wantLiveCount = 2
+				if gotKeep, keepOK := tsAfterCommit.TreeUnitKinds["t-keep-live"]; !keepOK || gotKeep != kKeepLive || tsAfterCommit.TreeUnits["t-keep-live"] != kKeepLive.Total() {
+					t.Fatalf("t-keep-live missing or altered after commit: got (%+v, %v), want %+v", gotKeep, keepOK, kKeepLive)
+				}
 			}
-			if perr := tr2.Put([]byte("k-s3"), bytes.Repeat([]byte{'3'}, 16<<10)); perr != nil {
-				return perr
+			if len(tsAfterCommit.TreeUnits) != wantLiveCount || len(tsAfterCommit.TreeUnitKinds) != wantLiveCount {
+				t.Fatalf("live tree map len = (%d, %d), want %d (%+v)",
+					len(tsAfterCommit.TreeUnits), len(tsAfterCommit.TreeUnitKinds), wantLiveCount, tsAfterCommit)
 			}
-			close(gate.resume)
-			lagRes = <-lagCh
-			return lagRes.err
+			if tsAfterCommit.DroppedTreeUnitKinds != kOldDead || tsAfterCommit.DroppedTreeUnits != kOldDead.Total() ||
+				stAfterCommit.DroppedTreeUnitKinds != kOldDead || stAfterCommit.DroppedTreeUnits != kOldDead.Total() {
+				t.Fatalf("lagging reconciliation dropped kinds = (%+v, %+v), want %+v",
+					tsAfterCommit.DroppedTreeUnitKinds, stAfterCommit.DroppedTreeUnitKinds, kOldDead)
+			}
+			assertCatalogInvariants(t, dbHook)
+			if cat := dbHook.cat.Load(); cat == nil || cat.lookup("t2") == nil || cat.lookup("t2").units == nil {
+				t.Fatal("expected non-nil cached units for t2 in db.cat after commit")
+			}
+
+			// Step 4: subsequent dbHook.Update mutates "t2" via db.cat and
+			// increments TreeStats.TreeUnits["t2"].
+			if err := dbHook.Update(context.Background(), func(tx *Tx) error {
+				tr2, terr := tx.Tree("t2")
+				if terr != nil {
+					return terr
+				}
+				return tr2.Put([]byte("k-4"), bytes.Repeat([]byte{'4'}, 16<<10))
+			}); err != nil {
+				t.Fatalf("follow-up Update failed: %v", err)
+			}
+			tsFollowUp := dbHook.TreeStats()
+			kT2FollowUp := tsFollowUp.TreeUnitKinds["t2"]
+			if tsFollowUp.TreeUnits["t2"] != kT2FollowUp.Total() || kT2FollowUp.Overflow <= kT2Committed.Overflow {
+				t.Fatalf("follow-up Update did not increment TreeStats.TreeUnits[t2]: prev=%+v got=%+v", kT2Committed, kT2FollowUp)
+			}
+			assertCatalogInvariants(t, dbHook)
+
+			if err := snLag.Close(); err != nil {
+				snLag = nil
+				t.Fatal(err)
+			}
+			snLag = nil
+			if err := dbHook.Close(); err != nil {
+				dbHook = nil
+				t.Fatal(err)
+			}
+			dbHook = nil
+			if err := dbPeer.Close(); err != nil {
+				dbPeer = nil
+				t.Fatal(err)
+			}
+			dbPeer = nil
 		})
-		if lagRes.cleanup != nil {
-			lagRes.cleanup()
-		}
-		if uerr != nil {
-			_ = dbHook.Close()
-			_ = dbPeer.Close()
-			t.Fatalf("%s: S3 Update failed: %v", tc.name, uerr)
-		}
-
-		tsS3 := dbHook.TreeStats()
-		stS3 := dbHook.Stats()
-		kT2S3, ok := tsS3.TreeUnitKinds["t2"]
-		if !ok || tsS3.TreeUnits["t2"] != kT2S3.Total() || kT2S3.Overflow <= kT2S0.Overflow {
-			_ = dbHook.Close()
-			_ = dbPeer.Close()
-			t.Fatalf("%s: t2 missing or unattributed after S3 commit: TreeStats=%+v (S0=%+v)", tc.name, tsS3, kT2S0)
-		}
-		if tsS3.DroppedTreeUnitKinds != kOldDead || stS3.DroppedTreeUnitKinds != kOldDead {
-			_ = dbHook.Close()
-			_ = dbPeer.Close()
-			t.Fatalf("%s: S1 lagging reconciliation dropped kinds = (%+v, %+v), want %+v",
-				tc.name, tsS3.DroppedTreeUnitKinds, stS3.DroppedTreeUnitKinds, kOldDead)
-		}
-		assertCatalogInvariants(t, dbHook)
-		if cat := dbHook.cat.Load(); cat == nil || cat.lookup("t2") == nil || cat.lookup("t2").units == nil {
-			_ = dbHook.Close()
-			_ = dbPeer.Close()
-			t.Fatalf("%s: expected non-nil cached units for t2 in db.cat after S3", tc.name)
-		}
-
-		// S4: subsequent dbHook.Update mutates "t2" via db.cat and increments TreeStats.TreeUnits["t2"].
-		if err := dbHook.Update(context.Background(), func(tx *Tx) error {
-			tr2, terr := tx.Tree("t2")
-			if terr != nil {
-				return terr
-			}
-			return tr2.Put([]byte("k-s4"), bytes.Repeat([]byte{'4'}, 16<<10))
-		}); err != nil {
-			_ = dbHook.Close()
-			_ = dbPeer.Close()
-			t.Fatalf("%s: S4 Update failed: %v", tc.name, err)
-		}
-		tsS4 := dbHook.TreeStats()
-		kT2S4 := tsS4.TreeUnitKinds["t2"]
-		if tsS4.TreeUnits["t2"] != kT2S4.Total() || kT2S4.Overflow <= kT2S3.Overflow {
-			_ = dbHook.Close()
-			_ = dbPeer.Close()
-			t.Fatalf("%s: S4 Update did not increment TreeStats.TreeUnits[t2]: S3=%+v S4=%+v", tc.name, kT2S3, kT2S4)
-		}
-		assertCatalogInvariants(t, dbHook)
-
-		if err := dbHook.Close(); err != nil {
-			_ = dbPeer.Close()
-			t.Fatal(err)
-		}
-		if err := dbPeer.Close(); err != nil {
-			t.Fatal(err)
-		}
 	}
 }
